@@ -1,0 +1,17 @@
+version: "3.8"
+
+services:
+  battlestock:
+    build: .
+    container_name: battlestock
+    ports:
+      - "8765:8765"
+    environment:
+      # 金十 MCP 密钥（可选，不配置则快讯不可用但行情正常）
+      - JIN10_API_KEY=${JIN10_API_KEY:-}
+    volumes:
+      # 持久化行情磁盘缓存
+      - ./data/cache:/app/data/cache
+      # 可选：挂载本地密钥文件（优先于环境变量）
+      # - ./config.local.json:/app/config.local.json:ro
+    restart: unless-stopped

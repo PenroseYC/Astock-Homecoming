@@ -1,0 +1,764 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+打倒A股大魔王 · 本地行情代理
+
+启动：python server.py
+默认监听 http://127.0.0.1:8765 ，浏览器直接打开同目录 index.html 即可。
+
+行情主源：腾讯证券公开接口（qt.gtimg.cn / web.ifzq.gtimg.cn），缓存 5 分钟，
+追求稳定而非毫秒级实时；腾讯不可用时自动回退东方财富公开接口。
+同时转发金十数据 MCP 实时快讯（/api/news）。
+只做只读转发 + CORS 头 + 缓存，不保存 cookie、不代下单、不接触任何账户。
+数据来自公开行情，可能有延迟，仅供游戏娱乐。
+"""
+import hashlib
+import json
+import re
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
+
+import jin10_mcp
+
+ROOT = Path(__file__).resolve().parent
+PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BattleStockRPG/2.0"
+STATIC_DIR = ROOT  # 前端静态文件根目录（index.html/css/js/assets）
+CACHE = {}            # url -> (fetched_at, data)   进程内短缓存
+TEXT_CACHE = {}       # (url, encoding) -> (fetched_at, text)
+DISK_CACHE = ROOT / "data" / "cache"
+SAVE_FILE = ROOT / "data" / "save.json"   # 游戏存档权威副本（run + meta）
+DISK_CACHE_TTL = 30 * 60   # 磁盘缓存保留 30 分钟，主要服务冷启动与上游抖动
+QUOTE_TTL = 300        # 5 分钟缓存：允许最多 5 分钟延迟，换取更高稳定性
+
+INDEX_SECIDS = {"sse": "1.000001", "star": "1.000688"}
+INDEX_NAMES = {"sse": "上证指数", "star": "科创50"}
+MARKET_CACHE = {"ts": 0, "data": None}   # /api/market 短缓存，避免频繁重建快照
+
+QUOTE_FIELDS = "f1,f2,f3,f4,f12,f13,f14,f18,f20,f21"
+KLINE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
+KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
+
+# 东财行业名(f100) → 游戏板块（命中第一条规则；未命中则保留原行业名作为自定义板块）
+INDUSTRY_SECTOR_RULES = [
+    ("白酒", "消费"), ("食品", "消费"), ("饮料", "消费"), ("乳品", "消费"),
+    ("调味", "消费"), ("休闲食品", "消费"), ("预加工食品", "消费"), ("食品加工", "消费"),
+    ("家电", "消费"), ("厨卫", "消费"), ("小家电", "消费"), ("黑电", "消费"),
+    ("白色家电", "消费"), ("服装", "消费"), ("纺织", "消费"), ("造纸", "消费"),
+    ("包装", "消费"), ("化妆", "消费"), ("美容", "消费"), ("宠物", "消费"),
+    ("旅游", "消费"), ("酒店", "消费"), ("餐饮", "消费"), ("零售", "消费"),
+    ("商业百货", "消费"), ("互联网电商", "消费"), ("消费电子", "消费"),
+    ("养殖", "消费"), ("种植", "消费"), ("农业", "消费"),
+    ("银行", "银行"),
+    ("证券", "券商"), ("保险", "金融"), ("多元金融", "金融"), ("金融控股", "金融"),
+    ("医药", "医药"), ("生物制品", "医药"), ("医疗", "医药"), ("诊断", "医药"),
+    ("疫苗", "医药"), ("中药", "医药"), ("化学制药", "医药"),
+    ("光伏", "新能源"), ("风电", "新能源"), ("电池", "新能源"), ("锂", "新能源"),
+    ("储能", "新能源"), ("新能源汽车", "新能源"), ("电动车", "新能源"),
+    ("汽车整车", "新能源"), ("能源金属", "新能源"), ("光伏设备", "新能源"),
+    ("风电设备", "新能源"), ("电池化学品", "新能源"),
+    ("半导体", "芯片"), ("芯片", "芯片"), ("集成电路", "芯片"), ("电子元件", "芯片"),
+    ("元件", "芯片"), ("光学光电子", "芯片"), ("面板", "芯片"), ("半导体设备", "芯片"),
+    ("计算机", "软件"), ("软件", "软件"), ("IT服务", "软件"), ("安防", "软件"),
+    ("游戏", "软件"),
+    ("人工智能", "AI算力"), ("AI", "AI算力"), ("算力", "AI算力"), ("机器人", "AI算力"),
+    ("通信设备", "AI算力"), ("通信", "AI算力"), ("云计算", "AI算力"),
+    ("大数据", "AI算力"), ("互联网", "AI算力"),
+    ("石油", "中特估"), ("石化", "中特估"), ("油气", "中特估"), ("电信", "中特估"),
+    ("建筑装饰", "中特估"), ("建筑", "中特估"),
+    ("煤炭", "红利"), ("电力", "红利"), ("公用事业", "红利"), ("交运", "红利"),
+    ("交通运输", "红利"), ("物流", "红利"), ("钢铁", "红利"), ("有色", "红利"),
+]
+A_STOCK_RE = re.compile(r"^(60|68|00|30)\d{4}$")
+
+
+def map_industry(ind):
+    ind = str(ind or "")
+    for key, sec in INDUSTRY_SECTOR_RULES:
+        if key in ind:
+            return sec
+    return ind or "其他"
+
+
+def code_to_secid(code):
+    """6位A股代码 → 东财 secid（1.=沪 / 0.=深）；非沪深主板/科创/创业板返回 None。"""
+    code = str(code or "").strip()
+    if code.startswith(("60", "68")):
+        return "1." + code
+    if code.startswith(("00", "30")):
+        return "0." + code
+    return None
+
+
+def board_of(code):
+    if str(code).startswith("68"):
+        return "star"
+    if str(code).startswith("30"):
+        return "gem"
+    return "main"
+
+
+def em_industry_map(secids):
+    """批量取东财行业分类 f100，返回 {纯代码: 原始行业名}。"""
+    if not secids:
+        return {}
+    url = ("https://push2.eastmoney.com/api/qt/ulist.np/get"
+           "?fltt=2&secids=%s&fields=f12,f100" % ",".join(secids))
+    try:
+        raw = fetch_json(url, ttl=600)
+    except Exception:
+        return {}
+    diff = ((raw.get("data") or {}).get("diff")) or []
+    if isinstance(diff, dict):
+        diff = list(diff.values())
+    out = {}
+    for item in diff:
+        code = str(item.get("f12") or "")
+        if code:
+            out[code] = str(item.get("f100") or "")
+    return out
+
+
+def stock_search(keyword):
+    """全市场A股联想（东财 suggest），仅保留沪深主板/科创/创业板个股。"""
+    kw = (keyword or "").strip()
+    if not kw:
+        return {"items": []}
+    url = ("https://searchapi.eastmoney.com/api/suggest/get"
+           "?input=%s&type=14&token=74kEBF4zdiDMiy&count=30" % quote(kw))
+    try:
+        raw = fetch_json(url, ttl=600)
+    except Exception as e:
+        return {"items": [], "error": "搜索服务暂不可用：" + str(e)[:80]}
+    table = ((raw.get("QuotationCodeTable") or {}).get("Data")) or []
+    items = []
+    for x in table:
+        code = str(x.get("Code") or "")
+        name = str(x.get("Name") or "")
+        if x.get("Classify") != "AStock" or not A_STOCK_RE.fullmatch(code):
+            continue
+        if re.search(r"ST|退|PT", name, re.I):
+            continue
+        market = "SH" if code.startswith("6") else "SZ"
+        items.append({
+            "code": code, "name": name, "market": market,
+            "board": board_of(code), "sector": "", "industry": "", "tag": ""
+        })
+        if len(items) >= 12:
+            break
+    secids = [("1." if it["market"] == "SH" else "0.") + it["code"] for it in items]
+    industries = em_industry_map(secids)
+    for it in items:
+        it["industry"] = industries.get(it["code"], "")
+        it["sector"] = map_industry(it["industry"]) if it["industry"] else "其他"
+        it["tag"] = it["sector"]
+    return {"items": items, "source": "eastmoney-suggest"}
+
+
+def log(msg):
+    print("[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg), flush=True)
+
+
+def load_stock_codes():
+    """从 js/data.js 读取真实股票池，保持前后端单一数据源。"""
+    text = (ROOT / "js" / "data.js").read_text(encoding="utf-8")
+    pairs = re.findall(r"code:\s*'(\d{6})',\s*market:\s*'(SH|SZ)'", text)
+    return {code: ("1." if mkt == "SH" else "0.") + code for code, mkt in pairs}
+
+
+def _disk_path(kind, key):
+    h = hashlib.sha1((kind + "|" + key).encode("utf-8")).hexdigest()
+    return DISK_CACHE / (h + ".json")
+
+
+def _disk_read(kind, key, ttl):
+    """读磁盘缓存；超过 ttl 视为失效。返回 (存入时间戳, data) 或 None。"""
+    try:
+        p = _disk_path(kind, key)
+        if not p.exists():
+            return None
+        if time.time() - p.stat().st_mtime > ttl:
+            return None
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        ts = float(raw.get("ts") or 0)
+        if time.time() - ts > ttl:
+            return None
+        return ts, raw.get("data")
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def _disk_write(kind, key, data):
+    try:
+        p = _disk_path(kind, key)
+        p.write_text(json.dumps({"ts": time.time(), "data": data}, ensure_ascii=False),
+                     encoding="utf-8")
+    except OSError as e:
+        log("磁盘缓存写入失败: %s" % e)
+
+
+def fetch_json(url, ttl=QUOTE_TTL):
+    now = time.time()
+    if url in CACHE and now - CACHE[url][0] < ttl:
+        return CACHE[url][1]
+    disk = _disk_read("json", url, DISK_CACHE_TTL)
+    if disk:
+        CACHE[url] = disk
+        return disk[1]
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    CACHE[url] = (now, data)
+    _disk_write("json", url, data)
+    return data
+
+
+def fetch_text(url, ttl=QUOTE_TTL, encoding="utf-8"):
+    """腾讯行情返回纯文本（快照 GBK / K线 UTF-8），进程内 + 磁盘双层缓存。"""
+    now = time.time()
+    key = (url, encoding)
+    if key in TEXT_CACHE and now - TEXT_CACHE[key][0] < ttl:
+        return TEXT_CACHE[key][1]
+    disk_key = url + "|enc=" + encoding
+    disk = _disk_read("text", disk_key, DISK_CACHE_TTL)
+    if disk:
+        TEXT_CACHE[key] = disk
+        return disk[1]
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"})
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        text = resp.read().decode(encoding, "replace")
+    TEXT_CACHE[key] = (now, text)
+    _disk_write("text", disk_key, text)
+    return text
+
+
+def num(v, default=0.0):
+    try:
+        if v in (None, "-", ""):
+            return default
+        return float(v)
+    except (TypeError, ValueError):
+        return default
+
+
+def secid_to_tx(secid):
+    """东方财富式 1.000001 / 0.000858 → 腾讯式 sh000001 / sz000858。"""
+    market, code = str(secid).split(".", 1)
+    return ("sh" if market == "1" else "sz") + code
+
+
+def get_kline_tx(secid, limit=2, fqt=1):
+    sym = secid_to_tx(secid)
+    mode = "qfq" if fqt else ""
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+           "?param=%s,day,,,%d,%s" % (sym, limit, mode))
+    raw = fetch_text(url, QUOTE_TTL, "utf-8")
+    node = ((json.loads(raw).get("data") or {}).get(sym)) or {}
+    rows = node.get("qfqday") or node.get("day") or []
+    out = []
+    prev_close = None
+    for p in rows:
+        if len(p) < 6:
+            continue
+        close = num(p[2])
+        chg = round(close - prev_close, 2) if prev_close else 0.0
+        chg_pct = round((close / prev_close - 1) * 100, 2) if prev_close else 0.0
+        out.append({
+            "date": p[0], "open": num(p[1]), "close": close,
+            "high": num(p[3]), "low": num(p[4]), "volume": num(p[5]),
+            "amount": 0.0, "amplitude": 0.0, "chgPct": chg_pct,
+            "chg": chg, "turnover": 0.0
+        })
+        prev_close = close
+    return out
+
+
+def get_quotes_tx(secids):
+    """腾讯批量快照（GBK，~ 分隔）；每批 50 只，5 分钟缓存。"""
+    syms = [secid_to_tx(s) for s in secids]
+    out = {}
+    for i in range(0, len(syms), 50):
+        chunk = syms[i:i + 50]
+        raw = fetch_text("https://qt.gtimg.cn/q=" + ",".join(chunk), QUOTE_TTL, "gbk")
+        for line in raw.split(";"):
+            if '="' not in line:
+                continue
+            key, val = line.strip().split('="', 1)
+            p = val.strip().strip('"').split("~")
+            if len(p) < 35 or not p[2]:
+                continue
+            code = p[2]
+            # 用带市场前缀的符号作键，避免 sh000001（上证指数）与 sz000001（平安银行）冲突
+            sym = key.replace("v_", "")
+            price = num(p[3])
+            prev_close = num(p[4])
+            chg_pct = num(p[32])
+            if price and not prev_close and (1 + chg_pct / 100.0):
+                prev_close = price / (1 + chg_pct / 100.0)
+            out[sym] = {
+                "code": code,
+                "name": p[1].replace(" ", ""),
+                "price": price,
+                "chgPct": chg_pct,
+                "prevClose": prev_close,
+                "change": num(p[31]),
+                "amount": num(p[37]) * 10000,   # 万元 → 元
+                "quoteTime": p[30]
+            }
+    return out
+
+
+def get_kline_em(secid, limit=2, fqt=1):
+    """东方财富 K 线（腾讯异常时的备用源）。"""
+    url = ("https://push2his.eastmoney.com/api/qt/stock/kline/get"
+           "?secid=%s&fields1=%s&fields2=%s&klt=101&fqt=%d&end=20500101&lmt=%d"
+           % (secid, KLINE_FIELDS1, KLINE_FIELDS2, fqt, limit))
+    raw = fetch_json(url, ttl=QUOTE_TTL)
+    kl = (raw.get("data") or {}).get("klines") or []
+    out = []
+    for line in kl:
+        p = line.split(",")
+        if len(p) >= 11:
+            out.append({
+                "date": p[0], "open": num(p[1]), "close": num(p[2]),
+                "high": num(p[3]), "low": num(p[4]), "volume": num(p[5]),
+                "amount": num(p[6]), "amplitude": num(p[7]),
+                "chgPct": num(p[8]), "chg": num(p[9]), "turnover": num(p[10])
+            })
+    return out
+
+
+def get_quotes_em(secids):
+    """东方财富批量快照（备用源）。"""
+    url = ("https://push2.eastmoney.com/api/qt/ulist.np/get"
+           "?fltt=2&secids=%s&fields=%s" % (",".join(secids), QUOTE_FIELDS))
+    raw = fetch_json(url, ttl=QUOTE_TTL)
+    diff = ((raw.get("data") or {}).get("diff")) or []
+    if isinstance(diff, dict):
+        diff = list(diff.values())
+    out = {}
+    for item in diff:
+        code = str(item.get("f12", ""))
+        if not code:
+            continue
+        price = num(item.get("f2"))
+        chgPct = num(item.get("f3"))
+        prevClose = num(item.get("f18"))
+        if price and not prevClose:
+            prevClose = price / (1 + chgPct / 100.0) if (1 + chgPct / 100.0) else price
+        sym = ("sh" if str(item.get("f13")) == "1" else "sz") + code
+        out[sym] = {
+            "code": code, "name": item.get("f14", ""), "price": price,
+            "chgPct": chgPct, "prevClose": prevClose,
+            "change": num(item.get("f4")), "amount": num(item.get("f6") or item.get("f20"))
+        }
+    return out
+
+
+def get_kline(secid, limit=2, fqt=1):
+    global QUOTE_STATUS
+    try:
+        rows = get_kline_tx(secid, limit, fqt)
+        if rows:
+            QUOTE_STATUS = {"state": "ok", "detail": "腾讯证券主源", "checkedAt": cst_now().strftime("%H:%M:%S")}
+            return rows
+        QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线返回空数据，已回退东方财富", "checkedAt": cst_now().strftime("%H:%M:%S")}
+    except (ValueError, urllib.error.URLError, OSError, KeyError) as e:
+        log("腾讯K线异常，回退东方财富: %s" % e)
+        QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线异常(%s)，已回退东方财富" % str(e)[:80], "checkedAt": cst_now().strftime("%H:%M:%S")}
+    return get_kline_em(secid, limit, fqt)
+
+
+def get_quotes(secids):
+    global QUOTE_STATUS
+    try:
+        rows = get_quotes_tx(secids)
+        if rows:
+            QUOTE_STATUS = {"state": "ok", "detail": "腾讯证券主源", "checkedAt": cst_now().strftime("%H:%M:%S")}
+            return rows, "tencent", False
+        QUOTE_STATUS = {"state": "warn", "detail": "腾讯快照返回空数据，已回退东方财富", "checkedAt": cst_now().strftime("%H:%M:%S")}
+    except (ValueError, urllib.error.URLError, OSError) as e:
+        log("腾讯行情异常，回退东方财富: %s" % e)
+        QUOTE_STATUS = {"state": "warn", "detail": "腾讯快照异常(%s)，已回退东方财富" % str(e)[:80], "checkedAt": cst_now().strftime("%H:%M:%S")}
+    try:
+        rows = get_quotes_em(secids)
+        QUOTE_STATUS = {"state": "warn", "detail": "当前由东方财富备用源提供行情", "checkedAt": cst_now().strftime("%H:%M:%S")}
+        return rows, "eastmoney", True
+    except Exception as e:
+        QUOTE_STATUS = {"state": "error", "detail": "腾讯与东方财富均失败：%s" % str(e)[:80], "checkedAt": cst_now().strftime("%H:%M:%S")}
+        raise
+
+
+def fetch_news(kind="flash", keyword="", cursor=None, limit=8):
+    """通过金十 MCP 获取实时快讯 / 文章列表 / 关键词搜索，带短缓存。"""
+    kind = (kind or "flash").strip()
+    keyword = (keyword or "").strip()
+    cache_key = ("news", kind, keyword, cursor or "")
+    now = time.time()
+    ttl = 180 if kind.startswith("search") else 60
+    hit = CACHE.get(cache_key)
+    if hit and now - hit[0] < ttl:
+        out = dict(hit[1])
+        out["cached"] = True
+        out["ageSec"] = int(now - hit[0])
+        return out
+
+    global NEWS_STATUS
+    try:
+        if kind == "flash":
+            data = jin10_mcp.list_flash(cursor)
+            norm = [jin10_mcp.normalize_flash(x) for x in (data.get("items") or [])]
+        elif kind == "news":
+            data = jin10_mcp.list_news(cursor)
+            norm = [jin10_mcp.normalize_news(x) for x in (data.get("items") or [])]
+        elif kind == "search_news":
+            if not keyword:
+                raise ValueError("search_news 需要 keyword 参数")
+            data = jin10_mcp.search_news(keyword, cursor)
+            norm = [jin10_mcp.normalize_news(x) for x in (data.get("items") or [])]
+        elif kind == "search_flash":
+            if not keyword:
+                raise ValueError("search_flash 需要 keyword 参数")
+            data = jin10_mcp.search_flash(keyword)
+            norm = [jin10_mcp.normalize_flash(x) for x in (data.get("items") or [])]
+        else:
+            raise ValueError("不支持的资讯类型: " + kind)
+        NEWS_STATUS = {"state": "ok", "detail": "", "checkedAt": cst_now().strftime("%H:%M:%S")}
+    except (RuntimeError, ValueError, urllib.error.URLError, OSError) as e:
+        NEWS_STATUS = {"state": "error", "detail": str(e)[:200],
+                       "checkedAt": cst_now().strftime("%H:%M:%S")}
+        raise RuntimeError("金十快讯暂不可用：" + str(e))
+
+    limit = min(30, max(1, int(limit or 8)))
+    out = {
+        "source": "jin10-mcp",
+        "kind": kind,
+        "keyword": keyword,
+        "items": norm[:limit],
+        "total": len(norm),
+        "nextCursor": data.get("next_cursor", ""),
+        "hasMore": bool(data.get("has_more")) and bool(data.get("next_cursor")),
+        "updatedAt": cst_now().strftime("%Y-%m-%d %H:%M:%S"),
+        "cached": False,
+        "ageSec": 0
+    }
+    CACHE[cache_key] = (now, out)
+    return out
+
+
+def cst_now():
+    return datetime.now(timezone(timedelta(hours=8)))
+
+
+# 金十 MCP 最近一次请求状态：ok / error / unconfigured / unknown
+NEWS_STATUS = {"state": "unknown", "detail": "", "checkedAt": ""}
+QUOTE_STATUS = {"state": "unknown", "detail": "", "checkedAt": ""}
+QUOTE_SNAPSHOT_META = {"fetchedAt": 0, "ageSec": None, "cached": False,
+                       "source": "unknown", "fallback": False, "quoteTime": ""}
+
+
+def trading_status():
+    now = cst_now()
+    weekday = now.weekday()
+    hm = now.hour * 60 + now.minute
+    is_weekday = weekday < 5
+    morning = 9 * 60 + 30 <= hm <= 11 * 60 + 30
+    afternoon = 13 * 60 <= hm <= 15 * 60
+    return {
+        "serverTime": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "isWeekday": is_weekday,
+        "isTradingTime": is_weekday and (morning or afternoon),
+        "session": "盘中" if (is_weekday and (morning or afternoon)) else ("午休" if is_weekday and 11 * 60 + 30 < hm < 13 * 60 else "休市")
+    }
+
+
+def build_snapshot():
+    codes = load_stock_codes()
+    secids = list(INDEX_SECIDS.values()) + list(codes.values())
+    quotes, provider, fallback = get_quotes(secids)
+    idx_hist = get_kline(INDEX_SECIDS["sse"], limit=2)
+    trade_date = idx_hist[-1]["date"] if idx_hist else cst_now().strftime("%Y-%m-%d")
+
+    indices = {}
+    for key, secid in INDEX_SECIDS.items():
+        code = secid.split(".")[1]
+        q = quotes.get(secid_to_tx(secid), {})
+        indices[key] = {
+            "code": code,
+            "name": INDEX_NAMES[key],
+            "price": q.get("price", 0),
+            "chgPct": q.get("chgPct", 0),
+            "prevClose": q.get("prevClose", 0)
+        }
+    stocks = {}
+    for code, secid in codes.items():
+        q = quotes.get(secid_to_tx(secid))
+        if q and q.get("price"):
+            stocks[code] = q
+    movers = sorted([s for s in stocks.values() if s.get("chgPct")],
+                    key=lambda x: x["chgPct"], reverse=True)
+
+    global QUOTE_SNAPSHOT_META
+    now_ts = time.time()
+    prev_gen = QUOTE_SNAPSHOT_META.get("generatedAt") or now_ts
+    QUOTE_SNAPSHOT_META = {
+        "fetchedAt": now_ts,
+        "generatedAt": now_ts,
+        "ageSec": int(now_ts - prev_gen),
+        "cached": False,
+        "source": provider,
+        "fallback": fallback,
+        "quoteTime": quotes.get(secid_to_tx(INDEX_SECIDS["sse"]), {}).get("quoteTime", "")
+    }
+
+    return {
+        "source": ("eastmoney-fallback" if fallback else "tencent-real-time"),
+        "provider": ("东方财富（腾讯主源异常，备用源）" if fallback else "腾讯证券（缓存 5 分钟）"),
+        "cacheTtlSec": QUOTE_TTL,
+        "quoteTime": QUOTE_SNAPSHOT_META["quoteTime"],
+        "generatedAt": now_ts,
+        "tradeDate": trade_date,
+        "status": trading_status(),
+        "indices": indices,
+        "stocks": stocks,
+        "topGainers": movers[:5],
+        "topLosers": movers[-5:][::-1]
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    def _cors(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Cache-Control", "no-store")
+
+    def _send(self, code, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._cors()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        """接收前端存档：POST /api/save {run, meta} → 原子写入 data/save.json。"""
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if path.startswith("/api/"):
+            path = path[4:]
+        if path != "/save":
+            return self._send(404, {"error": "not found"})
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 10 * 1024 * 1024:
+                return self._send(400, {"error": "invalid body size"})
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                return self._send(400, {"error": "invalid payload"})
+            run = body.get("run")
+            meta = body.get("meta")
+            if run is not None and not isinstance(run, dict):
+                return self._send(400, {"error": "run must be an object"})
+            if meta is not None and not isinstance(meta, dict):
+                return self._send(400, {"error": "meta must be an object"})
+            payload = {
+                "savedAt": cst_now().strftime("%Y-%m-%d %H:%M:%S"),
+                "run": run, "meta": meta
+            }
+            SAVE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SAVE_FILE.with_name(SAVE_FILE.name + ".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(SAVE_FILE)
+            return self._send(200, {"ok": True})
+        except (ValueError, OSError) as e:
+            return self._send(500, {"error": str(e)})
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self._cors()
+        self.end_headers()
+
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        qs = parse_qs(parsed.query)
+        try:
+            # API 路由：/api/xxx 与 /xxx（前端 baseUrl 已含 /api 时两种都兼容）
+            path = parsed.path
+            if path.startswith("/api/"):
+                path = path[4:]
+            if path == "/" or path == "":
+                return self._send_static("index.html")
+            if path in ("/health", "/market", "/news", "/calendar", "/history", "/save", "/search", "/quotes"):
+                return self._handle_api(path, qs)
+            # 其余路径按静态文件处理（css/js/assets）
+            return self._send_static(path.lstrip("/"))
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            log("上游行情请求失败: %s" % e)
+            QUOTE_STATUS["state"] = "error"
+            QUOTE_STATUS["detail"] = "上游行情接口不可达(%s)" % str(e)[:80]
+            QUOTE_STATUS["checkedAt"] = cst_now().strftime("%H:%M:%S")
+            return self._send(502, {"error": "无法连接行情接口，请检查网络；代理已自动尝试腾讯与东方财富双源", "detail": str(e)})
+        except Exception as e:
+            log("异常: %s" % e)
+            return self._send(500, {"error": str(e)})
+
+    def _handle_api(self, path, qs):
+        if path == "/health":
+            snap_age = None
+            if QUOTE_SNAPSHOT_META.get("generatedAt"):
+                snap_age = int(time.time() - QUOTE_SNAPSHOT_META["generatedAt"])
+            return self._send(200, {
+                "ok": True,
+                "source": "tencent",
+                "cacheTtlSec": QUOTE_TTL,
+                "quote": {
+                    "state": QUOTE_STATUS.get("state", "unknown"),
+                    "detail": QUOTE_STATUS.get("detail", ""),
+                    "checkedAt": QUOTE_STATUS.get("checkedAt", ""),
+                    "provider": QUOTE_SNAPSHOT_META.get("source", "unknown"),
+                    "fallback": QUOTE_SNAPSHOT_META.get("fallback", False),
+                    "quoteTime": QUOTE_SNAPSHOT_META.get("quoteTime", ""),
+                    "snapshotAgeSec": snap_age,
+                    "snapshotCached": bool(snap_age is not None and snap_age > 1)
+                },
+                "news": {
+                    "state": NEWS_STATUS.get("state", "unknown"),
+                    "detail": NEWS_STATUS.get("detail", ""),
+                    "checkedAt": NEWS_STATUS.get("checkedAt", "")
+                },
+                **trading_status()
+            })
+        if path == "/save":
+            try:
+                if SAVE_FILE.exists():
+                    data = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
+                    return self._send(200, {
+                        "run": data.get("run"), "meta": data.get("meta"),
+                        "savedAt": data.get("savedAt", "")
+                    })
+            except (OSError, ValueError):
+                pass
+            return self._send(200, {"run": None, "meta": None, "savedAt": ""})
+        if path == "/search":
+            return self._send(200, stock_search((qs.get("q") or [""])[0]))
+        if path == "/quotes":
+            codes = [c.strip() for c in (qs.get("codes") or [""])[0].split(",") if c.strip()][:50]
+            pairs = [(c, code_to_secid(c)) for c in codes]
+            pairs = [(c, s) for c, s in pairs if s]
+            quotes = {}
+            if pairs:
+                rows, _provider, _fallback = get_quotes([s for _c, s in pairs])
+                for c, s in pairs:
+                    q = rows.get(secid_to_tx(s))
+                    if q:
+                        q = dict(q)
+                        q["code"] = c
+                        quotes[c] = q
+            return self._send(200, {"quotes": quotes})
+        if path == "/market":
+            snap = MARKET_CACHE.get("data")
+            age = time.time() - MARKET_CACHE.get("ts", 0) if MARKET_CACHE.get("ts") else None
+            if snap and age is not None and age < 30:
+                out = dict(snap)
+                out["snapshotAgeSec"] = int(age)
+                out["snapshotCached"] = True
+                return self._send(200, out)
+            data = build_snapshot()
+            MARKET_CACHE["ts"] = time.time()
+            MARKET_CACHE["data"] = data
+            return self._send(200, data)
+        if path == "/news":
+            kind = (qs.get("kind") or ["flash"])[0]
+            keyword = (qs.get("keyword") or [""])[0]
+            cursor = (qs.get("cursor") or [None])[0]
+            limit = (qs.get("limit") or ["8"])[0]
+            try:
+                return self._send(200, fetch_news(kind, keyword, cursor, limit))
+            except RuntimeError as e:
+                log("金十 MCP 请求失败: %s" % e)
+                return self._send(502, {"error": str(e)})
+        if path == "/calendar":
+            kl = get_kline(INDEX_SECIDS["sse"], limit=60)
+            return self._send(200, {"source": "tencent", "dates": [x["date"] for x in kl]})
+        if path == "/history":
+            raw_code = (qs.get("code") or [""])[0].strip()
+            limit = min(250, max(2, int((qs.get("limit") or ["60"])[0])))
+            codes = load_stock_codes()
+            secid = INDEX_SECIDS.get(raw_code) or codes.get(raw_code)
+            if not secid:
+                return self._send(400, {"error": "不在股票池中的代码: " + raw_code})
+            fqt = 0 if (qs.get("fqt") or ["1"])[0] == "0" else 1
+            return self._send(200, {"code": raw_code, "secid": secid, "fqt": fqt,
+                                    "klines": get_kline(secid, limit=limit, fqt=fqt)})
+        return self._send(404, {"error": "未知接口: " + path})
+
+    def _send_static(self, rel_path):
+        """安全静态文件服务：只允许根目录内的文件，防目录穿越。"""
+        rel = rel_path.lstrip("/") or "index.html"
+        target = (STATIC_DIR / rel).resolve()
+        try:
+            target.relative_to(STATIC_DIR.resolve())
+        except ValueError:
+            return self._send(403, {"error": "禁止访问"})
+        if not target.exists() or not target.is_file():
+            # SPA 兜底：未知路径返回 index.html
+            target = STATIC_DIR / "index.html"
+        ext = target.suffix.lower()
+        ctype = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "application/javascript; charset=utf-8",
+            ".json": "application/json; charset=utf-8",
+            ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
+            ".gif": "image/gif", ".svg": "image/svg+xml", ".webp": "image/webp",
+            ".ico": "image/x-icon", ".md": "text/markdown; charset=utf-8"
+        }.get(ext, "application/octet-stream")
+        body = target.read_bytes()
+        self.send_response(200)
+        self._cors()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        # 静态资源允许缓存，HTML 不缓存
+        if ext == ".html":
+            self.send_header("Cache-Control", "no-store")
+        else:
+            self.send_header("Cache-Control", "public, max-age=3600")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, fmt, *args):
+        log("%s - %s" % (self.address_string(), fmt % args))
+
+
+if __name__ == "__main__":
+    DISK_CACHE.mkdir(parents=True, exist_ok=True)
+    log("打倒A股大魔王 · 本地行情代理已启动: http://127.0.0.1:%d" % PORT)
+    log("股票池 %d 只，指数 2 个；主源腾讯证券（缓存 %d 秒），浏览器打开 index.html 即可连接。"
+        % (len(load_stock_codes()), QUOTE_TTL))
+    try:
+        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    except KeyboardInterrupt:
+        log("已停止")
+
+
+# 金十密钥探测：未配置时给出明确提示而非笼统报错
+def _jin10_configured():
+    try:
+        return bool(jin10_mcp.api_key())
+    except Exception:
+        return False
+
+
+if __name__ == "__main__" and not _jin10_configured():
+    log("提示：未检测到金十密钥（config.local.json 的 jin10.authorization 或 JIN10_API_KEY），"
+        "频道快讯将不可用；行情功能不受影响。")

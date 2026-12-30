@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>打倒A股大魔王 · 真实A股团本</title>
+  <link rel="stylesheet" href="./css/style.css">
+</head>
+<body>
+  <div class="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo">🐂</div>
+        <div>
+          <h1>打倒A股大魔王</h1>
+          <p>回本之家 · 每人独立 100 万 · 净值即战斗力 · 跑赢指数就输出，跑输就被锤</p>
+        </div>
+      </div>
+      <div class="hud">
+        <span class="hud-chip accent" id="hud-day">已结算 0 / 12 交易日</span>
+        <span class="hud-chip" id="hud-renown">声望 40</span>
+        <span class="hud-chip" id="hud-capital">花名册资产 ¥0</span>
+        <span class="hud-chip" id="hud-chapter">第 1 周目</span>
+        <span class="hud-chip" id="hud-mode">实时行情</span>
+        <span class="hud-chip idx-chip" id="hud-idx-sse">上证 --</span>
+        <span class="hud-chip idx-chip" id="hud-idx-star">科创50 --</span>
+        <button class="btn btn-ghost btn-small" id="btn-portfolio">📊 组合总览</button>
+        <button class="btn btn-ghost btn-small" id="btn-codex">📖 玩法与设定</button>
+        <button class="btn btn-ghost btn-small" id="btn-new">🔄 新开周目</button>
+      </div>
+    </header>
+
+    <div class="conn-error hidden" id="conn-error"></div>
+    <div id="health-slot" style="margin:0 0 12px"></div>
+    <div id="risk-slot" style="margin:0 0 12px"></div>
+
+    <main class="layout">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>⚔️ K线黑山 · 双魔王</h2>
+          <span class="phase-badge" id="phase-badge">招募与编队</span>
+        </div>
+        <div id="boss-list" style="padding:12px"></div>
+        <div id="news-slot" style="padding:0 12px 12px"></div>
+        <div id="guild-slot" style="padding:0 12px 12px"></div>
+        <div id="tactic-slot" style="padding:0 12px 12px"></div>
+        <div style="padding:0 12px 12px;display:grid;gap:8px">
+          <button class="btn btn-danger" id="btn-settle" data-act="settle">⚔️ 收盘结算 · 开打！</button>
+          <div class="action-row" style="margin:0">
+            <button class="btn btn-small" data-act="refresh">🔄 刷新行情</button>
+            <button class="btn btn-small" data-act="toggle-mode">切换演示/实时</button>
+          </div>
+          <div class="muted" id="trade-date">行情加载中</div>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>🛡️ 回本之家 · 队员花名册</h2>
+          <span class="phase-badge">最多 4 人出战</span>
+        </div>
+        <div id="squad-slot" style="padding:12px"></div>
+      </section>
+
+      <section class="panel panel-trade">
+        <div class="panel-head">
+          <h2>📈 队员专属交易台</h2>
+          <span class="muted">100股/手 · T+1 · 真实A股</span>
+        </div>
+        <div id="trade-slot" style="padding:12px"></div>
+      </section>
+    </main>
+
+    <footer class="foot">
+      使用真实 A 股公开行情（需运行本地代理 <b>python server.py</b>），可切换离线模拟演示。行情可能有延迟，仅供游戏娱乐，不构成任何投资建议。
+    </footer>
+  </div>
+
+  <div class="modal-mask hidden" id="recruit-modal">
+    <div class="modal" style="max-width:640px">
+      <div class="modal-head">
+        <h2>＋ 招募新队员</h2>
+        <button class="btn btn-small" data-act="close-recruit">✕</button>
+      </div>
+      <div class="modal-body" id="recruit-body"></div>
+    </div>
+  </div>
+
+  <div class="modal-mask hidden" id="report-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <h2 id="report-title">收盘战报</h2>
+        <button class="btn btn-small" id="btn-report-close">✕</button>
+      </div>
+      <div class="modal-body" id="report-body"></div>
+      <div class="modal-foot" id="report-foot"></div>
+    </div>
+  </div>
+
+  <div class="modal-mask hidden" id="codex-modal">
+    <div class="modal">
+      <div class="modal-head">
+        <h2>📖 公会设定集 · 打倒A股大魔王</h2>
+        <button class="btn btn-small" id="btn-codex-close">✕</button>
+      </div>
+      <div class="modal-body" id="codex-body"></div>
+      <div class="modal-foot">
+        <button class="btn btn-primary" id="btn-codex-ok">明白了，开打！</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-mask hidden" id="rename-modal">
+    <div class="modal" style="max-width:460px">
+      <div class="modal-head">
+        <h2>✏️ 队员重命名</h2>
+        <button class="btn btn-small" data-act="close-rename">✕</button>
+      </div>
+      <div class="modal-body" id="rename-body"></div>
+    </div>
+  </div>
+
+  <div class="modal-mask hidden" id="portfolio-modal">
+    <div class="modal" style="max-width:980px">
+      <div class="modal-head">
+        <h2>📊 回本之家 · 组合总览</h2>
+        <button class="btn btn-small" id="btn-portfolio-close">✕</button>
+      </div>
+      <div class="modal-body" id="portfolio-body"></div>
+      <div class="modal-foot" id="portfolio-foot"></div>
+    </div>
+  </div>
+
+  <div class="modal-mask hidden" id="snapshot-modal">
+    <div class="modal" style="max-width:560px">
+      <div class="modal-head">
+        <h2>💾 存档导入 / 导出</h2>
+        <button class="btn btn-small" id="btn-snapshot-close">✕</button>
+      </div>
+      <div class="modal-body" id="snapshot-body"></div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="./js/data.js"></script>
+  <script src="./js/market.js"></script>
+  <script src="./js/engine.js"></script>
+  <script src="./js/portraits.js"></script>
+  <script src="./js/ui.js"></script>
+  <script src="./js/main.js"></script>
+</body>
+</html>
