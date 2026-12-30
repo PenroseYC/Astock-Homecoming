@@ -14,6 +14,37 @@
 
 ---
 
+## 🖼️ 战场掠影
+
+<div align="center">
+
+**K线黑山 · 双魔王** —— 实时指数 + 护盾条 + 魔王台词，战争永远在进行
+
+<img src="docs/screenshots/bosses.png" width="420" alt="K线黑山双魔王与金十快讯"/>
+
+</div>
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/roster.png" alt="队员花名册"/></td>
+<td width="50%"><img src="docs/screenshots/topbar.png" alt="实时指数顶栏"/></td>
+</tr>
+<tr>
+<td>🛡️ <b>队员花名册</b>：日漫立绘 + 等级称号 + 独立净值/持仓/战损，一人一套房</td>
+<td>📊 <b>实时指数顶栏</b>：上证指数 / 科创50 现价与涨跌，红涨绿跌尽收眼底</td>
+</tr>
+</table>
+
+<div align="center">
+
+**全局视野** —— 三栏作战指挥台：魔王战线 / 花名册 / 交易台，一目了然
+
+<img src="docs/screenshots/overview.png" width="820" alt="游戏全景"/>
+
+</div>
+
+---
+
 ## 🔥 为什么是这个游戏
 
 A股三千点十年不破，与其在评论区抱怨，不如**拿起它当副本刷**。
