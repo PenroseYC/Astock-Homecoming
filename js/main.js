@@ -11,7 +11,11 @@
 
   function newRun(chapter) {
     const mode = M.getMode();
+    const prevLogin = (state && state.lastLoginDate) || E.localDateKey(new Date());
+    const prevTotalDays = (state && state.totalSettledDays) || 0;
     state = E.createGame({ chapter: chapter || 1, mode });
+    state.lastLoginDate = prevLogin; // 重开周目不重复发放当日登录声望
+    state.totalSettledDays = prevTotalDays; // 累计交易日跨周目保留（每 14 天全员回满血）
     state.committed = false;
     E.clearRun();
     E.saveRun(state);
@@ -78,7 +82,12 @@
       state = saved;
       state.committed = false;
       M.setMode(state.mode || 'live');
-      M.setBase(state.proxyBase || E.C.proxyBase + '/api');
+      // API 基址：localStorage 显式覆盖 > 同源 /api（页面由 server.py 托管，无论端口）
+      // 仅 file:// 直开时回退存档/默认代理地址，避免存档里的旧端口把请求带到错误的进程
+      const apiOverride = (typeof localStorage !== 'undefined' && localStorage.getItem('battlestock_api')) || '';
+      if (apiOverride) M.setBase(apiOverride);
+      else if (location.protocol.startsWith('http')) M.setBase(location.origin + '/api');
+      else M.setBase(state.proxyBase || E.C.proxyBase + '/api');
       UI.toast('已恢复公会进度：第 ' + state.chapter + ' 周目 · 已结算 ' + state.settledCount + ' 日');
     } else {
       state = E.createGame({ chapter: 1, mode: M.getMode() });
@@ -86,6 +95,23 @@
       E.saveRun(state);
     }
     E.syncCustomStocks(state); // 恢复自选股注册表（stockByCode 依赖）
+    // v2.2 每日登录赠送声望（30 × 累计天数，每天仅首次发放）
+    const loginGift = E.claimDailyLogin(state);
+    if (loginGift.ok) {
+      E.saveRun(state);
+      UI.toast(loginGift.msg);
+    }
+    // v2.1 股票池扩容：启动时拉沪深300名单并入 state.universe（随存档持久化，下次秒开）
+    M.fetchUniverse().then(res => {
+      if (res.items && res.items.length) {
+        const map = {};
+        for (const s of res.items) map[s.code] = s;
+        state.universe = map;
+        E.saveRun(state);
+        console.log('股票池扩容：沪深300 ' + res.items.length + ' 只已并入');
+        render();
+      }
+    }).catch(() => { /* 名单拉取失败不影响主流程 */ });
     // 启动时顺带探测一次行情/快讯健康状态
     M.health().then(h => {
       state.health = h;
@@ -105,6 +131,18 @@
         }
       }
     });
+    // S4 PWA：注册 Service Worker（仅 http/https 环境）
+    if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
+      const hadController = !!navigator.serviceWorker.controller;
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      // 新版本 SW 接管后自动刷新一次，让页面用上最新脚本（首次访问不刷新）
+      let reloaded = false;
+      navigator.serviceWorker.addEventListener('controllerchange', () => {
+        if (reloaded || !hadController) return;
+        reloaded = true;
+        location.reload();
+      });
+    }
     render();
     refreshSnapshot(false);
     UI.refreshNews();

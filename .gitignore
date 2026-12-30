@@ -20,6 +20,6 @@ Thumbs.db
 *.log
 tmp/
 
-# 运行时生成的存档与缓存（含个人游戏进度，禁止提交）
-data/
-*.tmp
+data/save.json
+data/*.json
+!data/.gitkeep

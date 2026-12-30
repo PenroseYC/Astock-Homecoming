@@ -47,7 +47,99 @@
   function syncCustomStocks(state) {
     const map = (state && state.extraStocks) || {};
     for (const k of Object.keys(map)) CUSTOM_STOCKS[k] = map[k];
+    // v2.1：沪深300名单同样注册进 CUSTOM_STOCKS，stockByCode 才能解析名字/板块
+    const uni = (state && state.universe) || {};
+    for (const k of Object.keys(uni)) if (!CUSTOM_STOCKS[k]) CUSTOM_STOCKS[k] = uni[k];
   }
+  // ===== v2.0 B2 装备稀有度体系 =====
+  // 流通市值/日成交量映射装备品阶：白/绿/蓝/紫/金
+  // 没有实时市值接口时，用成交量近似（成交量越大 → 流通性越好 → 品阶越高）
+  const RARITY_TIERS = [
+    { id: 'white', name: '凡铁', color: '#95a5a6', dmgBonus: 0, takenBonus: 0, volMin: 0 },
+    { id: 'green', name: '精工', color: '#27ae60', dmgBonus: 0.01, takenBonus: 0, volMin: 100000000 },
+    { id: 'blue', name: '秘银', color: '#2980b9', dmgBonus: 0.02, takenBonus: 0, volMin: 500000000 },
+    { id: 'purple', name: '史诗', color: '#8e44ad', dmgBonus: 0.03, takenBonus: 0.1, volMin: 1500000000 },
+    { id: 'gold', name: '传说', color: '#f39c12', dmgBonus: 0.03, takenBonus: -0.03, volMin: 4000000000 }
+  ];
+  function rarityOf(code, state) {
+    const snap = state && state.snapshot;
+    const q = snap && snap.stocks[code];
+    if (!q) return RARITY_TIERS[0];
+    // amount = 成交额（元）。腾讯源返回 amount 字段
+    const amount = q.amount || (q.price * (q.volume || 0)) || 0;
+    let tier = RARITY_TIERS[0];
+    for (const t of RARITY_TIERS) if (amount >= t.volMin) tier = t;
+    return tier;
+  }
+  function rarityAll(state) {
+    // 给持仓股票批量标注品阶
+    const out = {};
+    for (const m of state.members || []) {
+      for (const lot of m.lots || []) {
+        if (!out[lot.code]) out[lot.code] = rarityOf(lot.code, state);
+      }
+    }
+    return out;
+  }
+
+  // ===== v2.0 B3 时光回放模式 =====
+  // 用历史真实行情玩独立迷你周目（state.replay 与主进度完全隔离）
+  function createReplay(state, startIdx, days) {
+    // replay 状态：从历史 K 线的第 startIdx 天开始，玩 days 天迷你周目
+    return {
+      active: true,
+      startIdx,
+      days,
+      currentIdx: startIdx,
+      settledCount: 0,
+      members: [],        // 独立账户（复制主存档结构，但净值从 1 重新开始）
+      cash: 1000000,
+      lots: [],
+      nav: 1,
+      history: [],        // {idx, date, chg, ret, dmg, taken}
+      trades: []
+    };
+  }
+
+  function replayBuy(code, lots, price) {
+    const rp = arguments[3];
+    if (!rp || !rp.active) return { ok: false, msg: '时光本未开启' };
+    const qty = lots * 100;
+    const amount = round2(qty * price);
+    const fee = Math.max(5, round2(amount * C.commissionRate));
+    const total = round2(amount + fee);
+    if (total > rp.cash) return { ok: false, msg: '现金不足，需 ' + total.toFixed(2) + ' 元' };
+    rp.cash = round2(rp.cash - total);
+    rp.lots.push({ code, qty, cost: total / qty });
+    rp.trades.push({ side: 'buy', code, qty, price, fee, idx: rp.currentIdx });
+    return { ok: true, msg: '买入成功' };
+  }
+
+  function replaySell(code, qty, price) {
+    const rp = arguments[3];
+    if (!rp || !rp.active) return { ok: false, msg: '时光本未开启' };
+    const lot = rp.lots.find(l => l.code === code);
+    if (!lot || lot.qty < qty) return { ok: false, msg: '持仓不足' };
+    const amount = round2(qty * price);
+    const fee = round2(Math.max(5, amount * C.commissionRate) + amount * C.stampTaxRate);
+    rp.cash = round2(rp.cash + amount - fee);
+    lot.qty -= qty;
+    rp.lots = rp.lots.filter(l => l.qty > 0);
+    rp.trades.push({ side: 'sell', code, qty, price, fee, idx: rp.currentIdx });
+    return { ok: true, msg: '卖出成功' };
+  }
+
+  function replayNav(rp, klines) {
+    // 按当日 K 线价估值
+    const day = klines[rp.currentIdx];
+    let total = rp.cash;
+    for (const l of rp.lots) {
+      const price = day ? day.close : l.cost;
+      total += l.qty * price;
+    }
+    return round4(total / 1000000);
+  }
+
   function classById(id) { return D.CLASSES.find(c => c.id === id); }
   function bossById(id) { return D.BOSSES.find(b => b.id === id); }
   function tacticById(id) { return D.TACTICS.find(t => t.id === id); }
@@ -127,6 +219,7 @@
       powerNav: 1,
       prevPowerNav: 1,
       warLoss: 0,
+      hp: C.memberMaxHp,
       critCount: 0,
       liquidationCount: 0,
       reviveUsed: false,
@@ -164,8 +257,14 @@
       mode: opts.mode || 'live',
       proxyBase: opts.proxyBase || C.proxyBase,
       renown: C.initialRenown,
+      lastLoginDate: '',   // 每日登录声望领取日期（YYYY-MM-DD）
+      totalSettledDays: 0, // 跨周目累计结算交易日（每 14 天全员自动回满血）
       members: [],
       bosses: {},
+      // ===== B1 板块魔王团本 =====
+      sectorBosses: {},        // {sectorBossId: {hp, maxHp}} 当前板块魔王的血量
+      sectorBossOfWeek: null,  // 本周攻略的板块魔王 id
+      relics: [],              // 已掉落的板块圣物 id 列表（全团共享 +5% 输出）
       snapshot: null,
       settledDates: [],
       settledCount: 0,
@@ -175,6 +274,7 @@
       trades: [],        // 全团交易流水（组合查看器账本）
       hotSectors: [],    // 金十快讯识别出的当日热点板块
       extraStocks: {},   // 全市场搜索添加的自选股 {code: meta}
+      universe: {},      // v2.1 沪深300名单缓存 {code: meta}（启动时从 /api/universe 拉取）
       formation: 'balanced',
       captainId: null,
       techs: { research: 0, risk: 0, channel: 0 },
@@ -184,11 +284,63 @@
       createdAt: Date.now()
     };
     const hpScale = 1 + (state.chapter - 1) * C.bossHpGrowthPerChapter;
-    D.BOSSES.forEach(b => {
+    // A3：本周值守魔王——优先 state.activeBosses，否则按周种子从轮换池抽 2 名
+    const activeIds = pickWeeklyBosses(state);
+    state.activeBosses = activeIds;
+    D.BOSSES.filter(b => activeIds.includes(b.id)).forEach(b => {
       const maxHp = Math.round(b.baseHp * hpScale * 10) / 10;
       state.bosses[b.id] = { hp: maxHp, maxHp };
     });
+    // B1：本周板块魔王（每章随机 1 名，非已通关的）
+    const weeklySectorBoss = pickWeeklySectorBoss(state);
+    state.sectorBossOfWeek = weeklySectorBoss;
+    if (weeklySectorBoss) {
+      const sb = D.SECTOR_BOSSES.find(x => x.id === weeklySectorBoss);
+      if (sb) {
+        const maxHp = Math.round(sb.baseHp * hpScale * 10) / 10;
+        state.sectorBosses[weeklySectorBoss] = { hp: maxHp, maxHp };
+      }
+    }
     return state;
+  }
+
+  // B1：每周随机板块魔王（固定周种子，同周同魔王；已通关圣物的排除）
+  function pickWeeklySectorBoss(state) {
+    const beaten = state.relics || [];
+    const pool = (D.SECTOR_BOSSES || []).filter(x => !beaten.includes(x.id));
+    if (!pool.length) return null; // 11 圣物集齐 → 解锁隐藏周目
+    const now = new Date();
+    const jan4 = new Date(now.getFullYear(), 0, 4);
+    const week = Math.ceil((((now - jan4) / 86400000) + jan4.getDay() + 1) / 7);
+    const seed = (now.getFullYear() * 100 + week) | 0;
+    const idx = seed % pool.length;
+    return pool[idx].id;
+  }
+
+  // A3：每周随机选 2 名魔王值守（同周同魔王，seed=ISO周数）
+  function pickWeeklyBosses(state) {
+    // 老存档兼容：无 activeBosses 时默认经典双魔王
+    if (state.activeBosses && Array.isArray(state.activeBosses) && state.activeBosses.length === 2) {
+      return state.activeBosses;
+    }
+    // 用 ISO 周数做种子：同一年同一周永远同组合
+    const now = new Date();
+    const jan4 = new Date(now.getFullYear(), 0, 4);
+    const week = Math.ceil((((now - jan4) / 86400000) + jan4.getDay() + 1) / 7);
+    const pool = D.WEEKLY_BOSS_POOL || ['zz1000', 'gem', 'hs300'];
+    const seed = (now.getFullYear() * 100 + week) | 0;
+    const rand = mulberry(seed);
+    const shuffled = pool.slice().sort(() => rand() - 0.5);
+    return shuffled.slice(0, 2);
+  }
+  function mulberry(seed) {
+    let a = seed | 0;
+    return function () {
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), a | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
   }
 
   function toggleActive(state, memberId) {
@@ -211,15 +363,77 @@
     s.trades = Array.isArray(s.trades) ? s.trades : [];
     s.hotSectors = Array.isArray(s.hotSectors) ? s.hotSectors : [];
     s.extraStocks = s.extraStocks || {};
+    // v2.1 股票池扩容：沪深300名单缓存（code → meta）
+    s.universe = (s.universe && typeof s.universe === 'object') ? s.universe : {};
     s.stats = Object.assign({ totalDamage: 0, totalTaken: 0, totalHeal: 0, crits: 0, recruits: 0, fees: 0 }, s.stats || {});
+    // B1：旧存档兼容——板块魔王字段
+    s.sectorBosses = s.sectorBosses || {};
+    s.relics = Array.isArray(s.relics) ? s.relics : [];
+    s.sectorBossOfWeek = s.sectorBossOfWeek || null;
+    // A3：旧存档无 activeBosses → 默认经典双魔王；有则校验合法性
+    if (!Array.isArray(s.activeBosses) || s.activeBosses.length !== 2) {
+      s.activeBosses = null; // 触发 pickWeeklyBosses 在下次 createGame/结算时补齐
+    } else {
+      const valid = s.activeBosses.filter(id => D.BOSSES.some(b => b.id === id));
+      s.activeBosses = valid.length === 2 ? valid : null;
+    }
+    // 兜底：加载旧档时若 activeBosses 为空，立即按周种子补齐并初始化对应血量
+    if (!s.activeBosses) {
+      s.activeBosses = pickWeeklyBosses(s);
+      const hpScale = 1 + ((s.chapter || 1) - 1) * C.bossHpGrowthPerChapter;
+      for (const id of s.activeBosses) {
+        if (!s.bosses[id]) {
+          const b = D.BOSSES.find(x => x.id === id);
+          if (b) {
+            const maxHp = Math.round(b.baseHp * hpScale * 10) / 10;
+            s.bosses[id] = { hp: maxHp, maxHp };
+          }
+        }
+      }
+    }
+    // B1：旧档缺本周板块魔王 → 补齐（血量按章节缩放）
+    if (!s.sectorBossOfWeek) {
+      s.sectorBossOfWeek = pickWeeklySectorBoss(s);
+      if (s.sectorBossOfWeek && !s.sectorBosses[s.sectorBossOfWeek]) {
+        const sb = D.SECTOR_BOSSES.find(x => x.id === s.sectorBossOfWeek);
+        if (sb) {
+          const hpScale = 1 + ((s.chapter || 1) - 1) * C.bossHpGrowthPerChapter;
+          const maxHp = Math.round(sb.baseHp * hpScale * 10) / 10;
+          s.sectorBosses[s.sectorBossOfWeek] = { hp: maxHp, maxHp };
+        }
+      }
+    }
     for (const m of s.members || []) {
       const def = {
         level: 1, xp: 0, stance: 'balanced', wins: 0, daysFought: 0,
         streak: 0, bestStreak: 0, bestDayRet: 0, totalDmg: 0, totalTaken: 0,
-        fees: 0, peakPower: 1, maxDrawdown: 0, hotHits: 0, warLoss: 0
+        fees: 0, peakPower: 1, maxDrawdown: 0, hotHits: 0, warLoss: 0, hp: C.memberMaxHp
       };
       for (const k of Object.keys(def)) if (m[k] == null) m[k] = def[k];
       m.talents = Object.assign({ dmg: 0, guard: 0, fee: 0 }, m.talents || {});
+      if (m.status === 'liquidated') m.hp = 0;
+    }
+    // v2.2：每日登录声望（老存档从今天开始计）；累计交易日（每 14 天全员回满血）
+    s.lastLoginDate = s.lastLoginDate || '';
+    if (typeof s.totalSettledDays !== 'number') s.totalSettledDays = s.settledCount || 0;
+    // v2.2 战斗规则重做：旧存档按旧基数生成的 BOSS 血量按新基数等比缩放（保留剩余血量百分比）
+    const hpScaleNow = 1 + ((s.chapter || 1) - 1) * C.bossHpGrowthPerChapter;
+    const rescaleBoss = (cur, baseHp) => {
+      if (!cur || !(cur.maxHp > 0)) return;
+      const expect = Math.round(baseHp * hpScaleNow * 10) / 10;
+      if (Math.abs(cur.maxHp - expect) > 0.05) {
+        const ratio = Math.max(0, Math.min(1, cur.hp / cur.maxHp));
+        cur.maxHp = expect;
+        cur.hp = round2(expect * ratio);
+      }
+    };
+    for (const id of Object.keys(s.bosses || {})) {
+      const b = D.BOSSES.find(x => x.id === id);
+      if (b && s.bosses[id]) rescaleBoss(s.bosses[id], b.baseHp);
+    }
+    for (const id of Object.keys(s.sectorBosses || {})) {
+      const sb = D.SECTOR_BOSSES.find(x => x.id === id);
+      if (sb) rescaleBoss(s.sectorBosses[id], sb.baseHp);
     }
     return s;
   }
@@ -307,11 +521,15 @@
     return state.hotSectors;
   }
 
-  function logTrade(state, m, side, s, qty, price, fee) {
+  function logTrade(state, m, side, s, qty, price, fee, extra) {
+    const lot = m.lots.find(l => l.code === s.code);
     state.trades.push({
       date: currentTradeDate(state), memberId: m.id, memberName: m.name,
       code: s.code, stockName: s.name, sector: s.sector,
-      side, qty, price, fee: round2(fee)
+      side, qty, price, fee: round2(fee),
+      // A6 成就统计字段
+      blessing: !!(lot && lot.blessing), grade: lot ? lot.grade : null,
+      profitPct: side === 'sell' && lot ? round2((price / lot.cost - 1) * 100) : null
     });
     if (state.trades.length > 400) state.trades.splice(0, state.trades.length - 400);
   }
@@ -351,7 +569,7 @@
     return state.snapshot ? state.snapshot.tradeDate : '';
   }
 
-  function tradeBuy(state, memberId, code, lots) {
+  function tradeBuy(state, memberId, code, lots, opts) {
     if (!state.snapshot) return { ok: false, msg: '尚未获取行情，请先刷新行情。' };
     if (state.phase !== 'roster' && state.phase !== 'trade') return { ok: false, msg: '当前不是交易时段。' };
     if (state.settledDates.includes(state.snapshot.tradeDate)) {
@@ -379,16 +597,35 @@
     m.fees = round2((m.fees || 0) + fee);
     state.stats.fees = round2((state.stats.fees || 0) + fee);
     const existing = m.lots.find(l => l.code === code && l.buyDate === state.snapshot.tradeDate);
+    // A2：买入时写入鉴宝标记（blessing=RSI<30 抄底符；grade=D 衰减警告），由前端在下单前注入 opts
+    const bless = opts && opts.blessing ? true : false;
+    const grade = opts && opts.grade ? String(opts.grade) : null;
     if (existing) {
       const oldCostValue = existing.cost * existing.qty;
       existing.qty += qty;
       existing.cost = (oldCostValue + total) / existing.qty;
+      if (bless) existing.blessing = true;
+      if (grade) existing.grade = grade;
     } else {
-      m.lots.push({ code, qty, cost: total / qty, buyDate: state.snapshot.tradeDate });
+      const lot = { code, qty, cost: total / qty, buyDate: state.snapshot.tradeDate };
+      if (bless) lot.blessing = true;
+      if (grade) lot.grade = grade;
+      m.lots.push(lot);
     }
     refreshNav(state, m);
     logTrade(state, m, 'buy', s, qty, q.price, fee);
     return { ok: true, msg: m.name + ' 买入 ' + s.name + ' ' + qty + ' 股 @ ' + q.price.toFixed(2) + '，费 ' + fee.toFixed(2) + ' 元。' };
+  }
+
+  // A6：记录买入时的鉴宝标记到 trade（供成就统计）
+  function tradeBuyWithMeta(state, memberId, code, lots, meta) {
+    const r = tradeBuy(state, memberId, code, lots);
+    if (r.ok && meta && state.trades.length) {
+      const t = state.trades[state.trades.length - 1];
+      t.blessing = !!meta.blessing;
+      t.grade = meta.grade || null;
+    }
+    return r;
   }
 
   function sellableQty(state, member, code) {
@@ -556,7 +793,10 @@
       const m = state.members.find(x => x.id === r.memberId);
       if (m && (m.level || 1) >= 5) addAchievement(state, 'veteran');
       if (m && (m.level || 1) >= C.maxLevel) addAchievement(state, 'level_max');
+      if (m && (m.level || 1) >= 100) addAchievement(state, 'level_100');
+      if (m && (m.level || 1) >= 300) addAchievement(state, 'level_300');
       if (m && (m.bestStreak || 0) >= 3) addAchievement(state, 'streak3');
+      if (m && (m.bestStreak || 0) >= 7) addAchievement(state, 'streak_7');
       if (m && D.STOCKS.filter(s => m.lots.some(l => l.code === s.code))
                  .reduce((acc, s) => acc.add(s.sector), new Set()).size >= 5) {
         addAchievement(state, 'diversified');
@@ -566,6 +806,41 @@
     if (state.stats.crits >= 3) addAchievement(state, 'crit_master');
     if (state.formation !== 'balanced' && report.totalDamage > 0) addAchievement(state, 'formation');
     if (Object.values(state.techs || {}).some(v => v >= 2)) addAchievement(state, 'tech_up');
+
+    // ===== A6 新成就 =====
+    // 千股斩：累计交易过 50 只不同股票
+    const tradedCodes = new Set((state.trades || []).map(t => t.code));
+    if (tradedCodes.size >= 50) addAchievement(state, 'trader_50');
+    // 鉴宝宗师：单周目鉴宝 S 级 ≥10 次（统计所有队员的 grade==='S' 买入记录）
+    const sCount = (state.trades || []).filter(t => t.grade === 'S').length;
+    if (sCount >= 10) addAchievement(state, 'appraiser_10');
+    // 抄底猎手：RSI<30 买入且盈利 ≥5% 卖出 ×5 次
+    const dipWins = (state.trades || []).filter(t => t.blessing && t.side === 'sell' && t.profitPct >= 5).length;
+    if (dipWins >= 5) addAchievement(state, 'dip_hunter');
+    // 驭风者：ADX>25 期间持仓收益为正 ×7 日（近似：连续 7 日 investRet>0 且当日有持仓）
+    let windDays = 0;
+    for (let i = state.history.length - 1; i >= 0; i--) {
+      const h = state.history[i];
+      const hasPos = h.rows.some(r => r.investRet > 0);
+      if (hasPos) windDays++; else break;
+    }
+    if (windDays >= 7) addAchievement(state, 'wind_rider');
+    // 四面楚歌：同周目击败 4 种不同魔王
+    const beaten = new Set();
+    for (const h of state.history) {
+      for (const r of h.rows) {
+        for (const [bid, rr] of Object.entries(r.vs || {})) {
+          if (rr && rr.dmg > 0) beaten.add(bid);
+        }
+      }
+    }
+    if (beaten.size >= 4) addAchievement(state, 'four_bosses');
+    // 铁公鸡：单周目手续费 <100 元通关
+    if (state.phase === 'victory' && (state.stats.fees || 0) < 100) addAchievement(state, 'iron_chicken');
+    // 千万身家：花名册总资产 >1000万
+    const totalVal = state.members.filter(m => m.status === 'active')
+      .reduce((s, m) => s + accountValue(state, m), 0);
+    if (totalVal >= 10000000) addAchievement(state, 'rich_10m');
   }
 
   function settleDay(state) {
@@ -580,9 +855,17 @@
     fighters.sort((a, b) => b.powerNav - a.powerNav);
 
     const tactic = state.tacticSelected ? tacticById(state.tacticSelected) : null;
-    const sseChg = (state.snapshot.indices.sse.chgPct || 0) / 100;
-    const starChg = (state.snapshot.indices.star.chgPct || 0) / 100;
-    const benchmark = { sse: sseChg, star: starChg };
+    // A3：benchmark 按本周值守魔王动态取指数涨跌（缺省回退 sse/star）
+    const idxMap = { sse: 'sse', star: 'star', zz1000: 'zz1000', gem: 'gem', hs300: 'hs300' };
+    const benchmark = {};
+    for (const id of (state.activeBosses || [])) {
+      const idxKey = idxMap[id];
+      const idxData = idxKey && state.snapshot.indices[idxKey];
+      benchmark[id] = idxData ? (idxData.chgPct || 0) / 100 : 0;
+    }
+    // 兼容旧字段
+    if (benchmark.sse == null) benchmark.sse = (state.snapshot.indices.sse.chgPct || 0) / 100;
+    if (benchmark.star == null) benchmark.star = (state.snapshot.indices.star.chgPct || 0) / 100;
     const paladin = fighters.find(m => m.classId === 'paladin');
     const formation = formationById(state.formation);
     const techDmg = 1 + (state.techs.research || 0) * (techById('research') || { perLevel: 0.04 }).perLevel;
@@ -615,6 +898,20 @@
     const teamDmgMul = (tactic ? tactic.dmgMul : 1) * formation.dmgMul * techDmg
       * (sameClassBond ? 1.08 : 1) * (fullSquad ? 1.05 : 1);
 
+    // ===== A2 鉴宝战斗联动：抄底加持（RSI<30 买入 → 次日输出+3%）与鉴宝衰减（D级持仓 → 承伤+2%）=====
+    // 数据来源：lot.blessing（买入时由前端按 /api/indicators 写入）与 lot.grade（鉴宝评级）。
+    // 缺失时不生效，保证旧存档兼容。
+    function blessingOf(m) {
+      let cnt = 0;
+      for (const lot of m.lots) if (lot.blessing) cnt++;
+      return cnt;
+    }
+    function gradePenaltyOf(m) {
+      let cnt = 0;
+      for (const lot of m.lots) if (lot.grade === 'D') cnt++;
+      return cnt;
+    }
+
     function memberMults(m, slot) {
       const stance = stanceById(m.stance);
       const lv = m.level || 1;
@@ -643,109 +940,194 @@
       if (resonantSectors.some(x => secs.has(x))) dmg *= 1.05;
       const isHot = hotSectors.some(x => secs.has(x));
       if (isHot) dmg *= (1 + C.hotSectorBonus);
-      return { dmg: round4(dmg), taken: round4(taken), setBonus: maxSet, hot: isHot };
+      // B1 圣物加成：每件圣物 +5% 输出（全团共享），仅对持有对应板块股票的队员生效
+      if ((state.relics || []).length) {
+        const relicsOwned = (state.relics || []).filter(rid => {
+          const sb = D.SECTOR_BOSSES.find(x => x.id === rid);
+          if (!sb) return false;
+          // 队员持有该板块股票时生效
+          return m.lots.some(l => { const s = stockByCode(l.code); return s && s.sector === sb.sectorKey; });
+        }).length;
+        if (relicsOwned > 0) dmg *= (1 + relicsOwned * 0.05);
+      }
+      // B2 装备稀有度：按持仓股票品阶加成（输出+，紫阶以上波动+）
+      let rarityOwned = 0;
+      for (const lot of m.lots) {
+        const r = rarityOf(lot.code, state);
+        if (r && r.dmgBonus) { dmg *= (1 + r.dmgBonus); rarityOwned++; }
+      }
+      if (rarityOwned) taken *= (1 + Math.min(0.1, rarityOwned * 0.01)); // 紫金装波动代价：每只+1%承伤上限10%
+      // A2 抄底加持：持有 RSI<30 买入的「幸运符」仓位，每只 +1.5% 输出（上限 3 只）
+      const blessed = blessingOf(m);
+      if (blessed > 0) dmg *= (1 + Math.min(3, blessed) * 0.015);
+      // A2 鉴宝衰减：D 级持仓每只承伤 +0.8%（警告性惩罚，上限 3 只）
+      const badLots = gradePenaltyOf(m);
+      if (badLots > 0) taken *= (1 + Math.min(3, badLots) * 0.008);
+      return { dmg: round4(dmg), taken: round4(taken), setBonus: maxSet, hot: isHot,
+        blessed, gradePenalty: badLots };
     }
 
-    function bossPhase(bs) {
+    function bossPhase(bs, mechanic) {
       const r = bs.maxHp > 0 ? bs.hp / bs.maxHp : 0;
-      if (r <= 0.25) return { id: 'final', name: '终局形态', dmg: 1.15, taken: 1.35 };
-      if (r <= 0.50) return { id: 'enraged', name: '狂暴阶段', dmg: 1.08, taken: 1.20 };
+      // A3 创指狂徒：狂暴阈值提前至 60%/30%（常规 50%/25%）
+      const enrageAt = mechanic === 'earlyRage' ? 0.60 : 0.50;
+      const finalAt = mechanic === 'earlyRage' ? 0.30 : 0.25;
+      if (r <= finalAt) return { id: 'final', name: '终局形态', dmg: 1.15, taken: 1.35 };
+      if (r <= enrageAt) return { id: 'enraged', name: '狂暴阶段', dmg: 1.08, taken: 1.20 };
       return { id: 'normal', name: '常规阶段', dmg: 1, taken: 1 };
     }
 
+    // ===== v2.2 团队统一战斗规则（数值重做）=====
+    // 团队当日涨幅 = 全部出战队员组合净值合计的相对变化（等本金 100 万）
+    let prevSum = 0, nowSum = 0;
+    for (const m of fighters) { prevSum += (m.prevAccountNav || 1); nowSum += m.accountNav; }
+    const teamRet = prevSum > 0 ? (nowSum / prevSum - 1) : 0;
+
     const rows = [];
     const lines = [];
-    const bossDamage = { sse: 0, star: 0 };
-    const bossTakenWan = { sse: 0, star: 0 };
+    const bossDamage = {};
+    const bossTakenWan = {};
+    for (const id of (state.activeBosses || [])) { bossDamage[id] = 0; bossTakenWan[id] = 0; }
     let teamHeal = 0;
     let critsToday = 0;
 
     for (let slot = 0; slot < fighters.length; slot++) {
       const m = fighters[slot];
       const cls = classById(m.classId);
-      const mm = memberMults(m, slot);
+      const mm = memberMults(m, slot);   // 仅用于战报展示「倍率/加成」
       refreshNav(state, m);
       const prevAccount = m.prevAccountNav || 1;
       const prevPower = m.prevPowerNav || 1;
       const investRet = prevAccount > 0 ? (m.accountNav / prevAccount - 1) : 0;
-      const row = {
+      const hpBefore = m.hp == null ? C.memberMaxHp : m.hp;
+      rows.push({
         memberId: m.id, name: m.name, classId: m.classId, className: cls.name,
         level: m.level || 1, stance: m.stance || 'balanced', slot, mults: mm,
         hotBonus: mm.hot, prevPowerNav: prevPower, accountNav: m.accountNav, investRet,
-        vs: { sse: null, star: null },
-        healReceived: 0, revived: false, liquidated: false,
-        maxSingleHit: 0, cashOnly: m.lots.length === 0
-      };
-      rows.push(row);
+        vs: {}, healReceived: 0, hpBefore, hpLoss: 0, hpAfter: hpBefore,
+        maxSingleHit: 0, revived: false, liquidated: false, cashOnly: m.lots.length === 0
+      });
+    }
 
-      for (const boss of D.BOSSES) {
-        const bs = state.bosses[boss.id];
-        if (bs.hp <= 0) {
-          row.vs[boss.id] = { diffPP: 0, kind: 'dead', dmg: 0, takenWan: 0, navLoss: 0 };
-          continue;
-        }
-        const idxRet = benchmark[boss.id];
-        const diffPP = (investRet - idxRet) * 100;
-        const phase = bossPhase(bs);
-        const rr = {
-          benchmark: idxRet, diffPP: Math.round(diffPP * 100) / 100, phase: phase.name,
-          kind: diffPP > 0.001 ? 'hit' : (diffPP < -0.001 ? 'hurt' : 'draw'),
-          dmg: 0, takenWan: 0, navLoss: 0, crit: false, affinity: false, ko: false, revived: false
-        };
+    const n = fighters.length;
+    const activeBossList = D.BOSSES.filter(b => (state.activeBosses || []).includes(b.id));
+    // 旧版「输出/承伤」倍率逐队员还原（新规则只替换基数，附加 buff 全部照旧生效）
+    function memberBossMults(m, row, boss) {
+      const cls = classById(m.classId);
+      const mm = row.mults;
+      let dmgMulBoss = 1, takenMulBoss = 1;
+      const memberSectors = new Set(m.lots.map(l => (stockByCode(l.code) || {}).sector));
+      if (boss.mechanic === 'smallcap') {
+        const hasSmall = m.lots.some(l => { const s = stockByCode(l.code); return s && s.board !== 'main'; });
+        if (hasSmall) { dmgMulBoss *= 1.1; takenMulBoss *= 1.1; }
+      } else if (boss.mechanic === 'bluechip') {
+        if (memberSectors.has('红利')) dmgMulBoss *= 0.8;
+      }
+      return { cls, mm, dmgMulBoss, takenMulBoss };
+    }
 
-        if (diffPP > 0.001) {
-          let dmg = prevPower * diffPP * boss.dmgCoef * (cls.dmgMul[boss.id] || 1) * mm.dmg * phase.dmg;
-          rr.affinity = hasAffinity(m, cls.affinitySector);
-          if (rr.affinity) dmg *= 1.10;
-          if (cls.critThresholdPP && diffPP >= cls.critThresholdPP) {
-            dmg *= 1.5; rr.crit = true; critsToday++; m.critCount++; state.stats.crits++;
+    for (const boss of activeBossList) {
+      const bs = state.bosses[boss.id];
+      if (!bs || bs.hp <= 0) {
+        for (const row of rows) row.vs[boss.id] = { diffPP: 0, kind: 'dead', dmg: 0, hpLoss: 0 };
+        continue;
+      }
+      const idxRet = benchmark[boss.id];
+      const diffPP = (teamRet - idxRet) * 100; // 团队涨幅 − 指数涨幅（百分点）
+      const phase = bossPhase(bs, boss.mechanic);
+      if (diffPP > 0.001) {
+        // v2.2 基数：Δ × 10000 点（例：指数 −1%、团队 +1% → 2pp → 2×10000）。旧倍率照常叠加。
+        const baseWan = diffPP * ((C.bossDamagePerPP || 10000) / 10000);
+        let sumFactor = 0;
+        const factors = [];
+        for (const row of rows) {
+          const m = fighters.find(x => x.id === row.memberId);
+          const mm = row.mults;
+          const mb = memberBossMults(m, row, boss);
+          const cls = mb.cls;
+          const mPrev = m.prevAccountNav || 1;
+          const mRet = mPrev > 0 ? (m.accountNav / mPrev - 1) : 0;
+          const mDiff = (mRet - idxRet) * 100;
+          let f = boss.dmgCoef * (cls.dmgMul[boss.id] || 1) * mm.dmg * phase.dmg * mb.dmgMulBoss;
+          const affinity = hasAffinity(m, cls.affinitySector);
+          if (affinity) f *= 1.10;
+          const crit = !!(cls.critThresholdPP && mDiff >= cls.critThresholdPP);
+          if (crit) {
+            f *= 1.5;
+            critsToday++;
+            m.critCount = (m.critCount || 0) + 1;
+            state.stats.crits++;
           }
-          if (mm.hot) m.hotHits = (m.hotHits || 0) + 1;
-          dmg = Math.max(0.1, Math.round(dmg * 10) / 10);
-          const actual = Math.min(bs.hp, dmg);
-          bs.hp = round2(Math.max(0, bs.hp - actual));
-          rr.dmg = actual;
-          row.maxSingleHit = Math.max(row.maxSingleHit, actual);
-          bossDamage[boss.id] = round2(bossDamage[boss.id] + actual);
-          state.stats.totalDamage = round2(state.stats.totalDamage + actual);
           if (cls.healOnBeat) teamHeal += cls.healOnBeat;
-          lines.push('⚔️ ' + m.name + '（净值涨幅 ' + signed(investRet * 100) + '%）跑赢 '
-            + boss.name + '（' + signed(idxRet * 100) + '%），造成 <b>' + actual.toFixed(1) + ' 万</b>战斗力伤害'
-            + (rr.crit ? ' 💥暴击' : '') + (rr.affinity ? '【' + cls.affinityName + '】' : '')
-            + (mm.hot ? ' 🔥热点加成' : '') + (phase.id !== 'normal' ? ' · ' + phase.name : '') + '！');
-        } else if (diffPP < -0.001) {
-          const deficit = -diffPP;
-          let takenWan = prevPower * deficit * boss.atkCoef * (cls.takenMul || 1) * mm.taken * phase.taken;
-          takenWan = Math.max(0.1, Math.round(takenWan * 100) / 100);
-          const navLoss = takenWan / 100; // 1 万战斗力点 = 0.0100 净值
-          rr.takenWan = takenWan;
-          rr.navLoss = navLoss;
-          bossTakenWan[boss.id] = round2(bossTakenWan[boss.id] + takenWan);
-          state.stats.totalTaken = round2(state.stats.totalTaken + takenWan);
-          m.warLoss = round4(m.warLoss + navLoss);
-          lines.push('🩸 ' + boss.name + '「' + boss.attackName + '」' + (phase.id !== 'normal' ? '【' + phase.name + '】' : '')
-            + '反击！' + m.name + ' 落后 ' + deficit.toFixed(2) + 'pp，净值战损 -' + navLoss.toFixed(4)
-            + '（' + takenWan.toFixed(2) + ' 万战斗力）。');
-        } else {
-          lines.push('⚖️ ' + m.name + ' 与 ' + boss.name + ' 打平，双方互相看了一眼K线。');
+          if (mm.hot) m.hotHits = (m.hotHits || 0) + 1;
+          factors.push({ row, f, crit, affinity });
+          sumFactor += f;
         }
-        row.vs[boss.id] = rr;
+        const teamFactor = n > 0 ? sumFactor / n : 0;
+        const bossPts = bs.hp * 10000; // bs.hp 以「万」存储
+        const dmgPts = baseWan * teamFactor * 10000;
+        const actualPts = Math.min(bossPts, dmgPts);
+        const actualWan = round2(actualPts / 10000);
+        bs.hp = round2(Math.max(0, (bossPts - actualPts) / 10000));
+        bossDamage[boss.id] = round2(bossDamage[boss.id] + actualWan);
+        state.stats.totalDamage = round2(state.stats.totalDamage + actualWan);
+        lines.push('⚔️ 团队跑赢 ' + boss.name + '（团队 ' + signed(teamRet * 100) + '% vs 指数 ' + signed(idxRet * 100) + '%，超额 '
+          + diffPP.toFixed(2) + 'pp），基准 ' + baseWan.toFixed(2) + ' 万 × 平均倍率 ' + teamFactor.toFixed(2)
+          + ' → 造成 <b>' + actualWan.toFixed(2) + ' 万</b>血量伤害（' + Math.round(actualPts) + ' 点）！'
+          + (phase.id !== 'normal' ? ' · ' + phase.name : ''));
+        for (const it of factors) {
+          const share = sumFactor > 0 ? actualWan * it.f / sumFactor : actualWan / n;
+          it.row.vs[boss.id] = {
+            diffPP: round2(diffPP), kind: 'hit', dmg: round2(share), hpLoss: 0,
+            crit: it.crit, affinity: it.affinity, phase: phase.name
+          };
+        }
+      } else if (diffPP < -0.001) {
+        const deficit = -diffPP;
+        // v2.2 基数：每名队员 |Δ| × 100 HP；旧承伤倍率（魔王反击系数/职业/姿态/阵型/科技/羁绊/天赋/机制）照常叠加
+        const baseHp = deficit * (C.memberDamagePerPP || 100);
+        let takenTotal = 0;
+        for (const row of rows) {
+          const m = fighters.find(x => x.id === row.memberId);
+          const mb = memberBossMults(m, row, boss);
+          const cls = mb.cls;
+          let hpLoss = baseHp * (boss.atkCoef || 1) * (cls.takenMul || 1) * mb.mm.taken * phase.taken * mb.takenMulBoss;
+          hpLoss = Math.max(1, Math.round(hpLoss));
+          const cur = m.hp == null ? C.memberMaxHp : m.hp;
+          const take = Math.min(cur, hpLoss);
+          m.hp = Math.round(cur - take);
+          row.hpLoss = (row.hpLoss || 0) + take;
+          row.vs[boss.id] = { diffPP: round2(diffPP), kind: 'hurt', dmg: 0, hpLoss: take, phase: phase.name };
+          state.stats.totalTaken = round2(state.stats.totalTaken + take);
+          takenTotal += take;
+        }
+        bossTakenWan[boss.id] = round2(bossTakenWan[boss.id] + takenTotal);
+        lines.push('🩸 ' + boss.name + '「' + boss.attackName + '」反击！团队 ' + signed(teamRet * 100) + '% 落后指数 '
+          + signed(idxRet * 100) + '%（' + deficit.toFixed(2) + 'pp），基础每名队员 |Δ|×100=' + Math.round(baseHp)
+          + ' HP，按各人职业/姿态/科技/机制倍率结算（共 -' + Math.round(takenTotal) + ' HP）。');
+      } else {
+        for (const row of rows) row.vs[boss.id] = { diffPP: round2(diffPP), kind: 'draw', dmg: 0, hpLoss: 0, phase: phase.name };
+        lines.push('⚖️ 团队与 ' + boss.name + ' 打平（团队 ' + signed(teamRet * 100) + '% vs 指数 ' + signed(idxRet * 100) + '%），双方互相看了一眼K线。');
       }
     }
 
-    // 牧师祷言单日上限 +0.0090，计策回复另计
+    // 牧师祷言单日上限 +0.0090（净值折算为 HP：×10000），计策回复另计
     teamHeal = Math.min(C.healCapPerDay, teamHeal);
     teamHeal += tactic ? tactic.heal : 0;
     if (teamHeal > 0) {
-      for (const m of fighters) {
-        const before = m.warLoss;
-        m.warLoss = round4(Math.max(-0.02, m.warLoss - teamHeal));
-        const gained = before - m.warLoss;
-        const row = rows.find(r => r.memberId === m.id);
-        row.healReceived = round4(gained);
+      const healHp = Math.round(teamHeal * 10000);
+      if (healHp > 0) {
+        for (const m of fighters) {
+          if (m.status !== 'active') continue;
+          const row = rows.find(r => r.memberId === m.id);
+          const before = m.hp == null ? C.memberMaxHp : m.hp;
+          const after = Math.min(C.memberMaxHp, before + healHp);
+          m.hp = after;
+          row.healReceived = after - before;
+        }
+        state.stats.totalHeal = round2((state.stats.totalHeal || 0) + healHp);
+        lines.push('💚 牧师祷言/计策生效，出战队员各回复 HP +' + healHp + '。');
       }
-      state.stats.totalHeal = round4(state.stats.totalHeal + teamHeal);
-      lines.push('💚 公会补给生效，出战队员战斗力净值回复约 +' + teamHeal.toFixed(4) + '。');
     }
 
     // 更新净值、判定清盘/复活，并结算等级与组合统计
@@ -753,12 +1135,14 @@
       const cls = classById(m.classId);
       const row = rows.find(r => r.memberId === m.id);
       refreshNav(state, m);
-      const aliveBosses = D.BOSSES.filter(b => state.bosses[b.id].hp > 0);
+      const aliveBosses = (state.activeBosses || D.DEFAULT_BOSSES || ['sse', 'star'])
+        .map(id => D.BOSSES.find(b => b.id === id)).filter(b => b && state.bosses[b.id] && state.bosses[b.id].hp > 0);
       const beatAll = aliveBosses.length > 0 && aliveBosses.every(b => row.vs[b.id].kind === 'hit');
       row.memberDmg = round2(Object.values(row.vs).reduce((s, r) => s + (r && r.dmg ? r.dmg : 0), 0));
-      row.memberTaken = round2(Object.values(row.vs).reduce((s, r) => s + (r && r.takenWan ? r.takenWan : 0), 0));
+      row.memberTaken = round2(Object.values(row.vs).reduce((s, r) => s + (r && r.hpLoss ? r.hpLoss : 0), 0));
       m.totalDmg = round2((m.totalDmg || 0) + row.memberDmg);
       m.totalTaken = round2((m.totalTaken || 0) + row.memberTaken);
+      row.maxSingleHit = row.memberDmg; // 成就「一记重拳」：单日单人输出（万）
       m.daysFought = (m.daysFought || 0) + 1;
       m.bestDayRet = Math.max(m.bestDayRet || 0, row.investRet);
       if (beatAll) {
@@ -772,26 +1156,29 @@
       const dd = m.peakPower > 0 ? Math.max(0, 1 - m.powerNav / m.peakPower) : 0;
       m.maxDrawdown = Math.max(m.maxDrawdown || 0, round4(dd));
 
-      if (m.powerNav <= C.liquidationNav) {
+      if (m.powerNav <= C.liquidationNav || (m.hp || 0) <= 0) {
         if (cls.reviveOnce && !m.reviveUsed) {
           m.reviveUsed = true;
-          m.warLoss = round4(m.accountNav - D.CONFIG.reviveNav);
-          m.powerNav = D.CONFIG.reviveNav;
+          m.warLoss = round4(Math.max(0, m.accountNav - D.CONFIG.reviveNav));
+          m.powerNav = round4(Math.max(0, m.accountNav - m.warLoss));
+          m.hp = C.memberMaxHp;
           row.revived = true;
           row.afterPowerNav = m.powerNav;
-          lines.push('✨ 圣光降临！' + m.name + ' 以 ' + navStr(m.powerNav) + ' 战斗力原地复活！');
+          lines.push('✨ 圣光降临！' + m.name + ' 以 ' + navStr(m.powerNav) + ' 战斗力与满血原地复活！');
         } else {
           m.status = 'liquidated';
           m.active = false;
+          m.hp = 0;
           m.liquidationCount++;
           row.liquidated = true;
           row.afterPowerNav = 0;
-          lines.push('☠️ ' + m.name + ' 战斗力跌破 ' + navStr(C.liquidationNav) + '，心态崩盘清盘退场！');
+          lines.push('☠️ ' + m.name + (m.powerNav <= C.liquidationNav ? ' 组合净值跌破 ' + navStr(C.liquidationNav) : ' 血量归零') + '，心态崩盘清盘退场！');
         }
       } else {
         row.afterPowerNav = m.powerNav;
         // 娱乐向保底：每日出战即可获得 10 XP 养成金，剩余部分靠全胜/暴击额外奖励
-        const xp = C.xpDailyBase + (beatAll ? 8 : 0) + ((row.vs.sse && row.vs.sse.crit) || (row.vs.star && row.vs.star.crit) ? 5 : 0);
+        const anyCrit = Object.values(row.vs).some(v => v && v.crit);
+        const xp = C.xpDailyBase + (beatAll ? 8 : 0) + (anyCrit ? 5 : 0);
         const ups = grantXp(m, xp);
         row.levelUp = ups;
         row.xpGained = xp;
@@ -799,6 +1186,7 @@
         if (ups > 0) lines.push('🎖️ ' + m.name + ' 升至 Lv.' + m.level + '「' + titleOf(m).icon + ' ' + titleOf(m).name + '」，战斗系数提升'
           + (talentPointsOf(m) > 0 ? '，获得 ' + talentPointsOf(m) + ' 点天赋！' : '！'));
       }
+      row.hpAfter = m.hp;
       m.prevAccountNav = m.accountNav;
       m.prevPowerNav = m.powerNav;
     }
@@ -807,26 +1195,123 @@
       state.captainId = next ? next.id : null;
     }
 
+    // ===== B1 板块魔王战斗（独立于指数魔王，用板块指数涨跌幅作基准）=====
+    let sectorRelicDropped = null;
+    if (state.sectorBossOfWeek && state.sectorBosses[state.sectorBossOfWeek]) {
+      const sb = D.SECTOR_BOSSES.find(x => x.id === state.sectorBossOfWeek);
+      const bs = state.sectorBosses[state.sectorBossOfWeek];
+      if (sb && bs && bs.hp > 0) {
+        // 板块基准：用该板块基础池成分股平均涨跌（从 snapshot.stocks 聚合）
+        const sectorCodes = D.STOCKS.filter(s => s.sector === sb.sectorKey).map(s => s.code);
+        const sectorChgs = sectorCodes
+          .map(c => state.snapshot.stocks[c])
+          .filter(Boolean)
+          .map(q => q.chgPct || 0);
+        const sectorChg = sectorChgs.length ? sectorChgs.reduce((a, b) => a + b, 0) / sectorChgs.length : 0;
+        const sectorDiffPP = (teamRet - sectorChg / 100) * 100;
+        if (sectorDiffPP > 0.001) {
+          // 旧版板块魔王输出公式（圣物/受击系数/人数系数）叠加在新基数（超额 pp × 10000 点）上
+          const relicMul = 1 + (state.relics || []).length * 0.05;
+          const dmgWan = sectorDiffPP * (sb.dmgCoef || 1) * relicMul * Math.max(1, rows.length) * 0.6;
+          const bossPts = bs.hp * 10000;
+          const actualPts = Math.min(bossPts, dmgWan * 10000);
+          const actualWan = round2(actualPts / 10000);
+          bs.hp = round2(Math.max(0, (bossPts - actualPts) / 10000));
+          state.stats.totalDamage = round2(state.stats.totalDamage + actualWan);
+          lines.push('🏰 板块魔王「' + sb.name + '」（' + sb.sector + ' 板块 ' + sectorChg.toFixed(2) + '%）受到全团攻击，'
+            + '团队超额 ' + sectorDiffPP.toFixed(2) + 'pp，造成 <b>' + actualWan.toFixed(2) + ' 万</b>血量伤害（受击系数 ×' + (sb.dmgCoef || 1).toFixed(2) + ' · 圣物 ×' + relicMul.toFixed(2) + '）！');
+          // 通关掉落圣物
+          if (bs.hp <= 0) {
+            if (!(state.relics || []).includes(sb.id)) {
+              state.relics = [...(state.relics || []), sb.id];
+              sectorRelicDropped = sb.id;
+              lines.push('✨ 板块魔王倒下！掉落圣物【' + sb.title + '】——持有 ' + sb.sector + ' 板块股票时全团输出永久 +5%！');
+            }
+          }
+        } else if (sectorDiffPP < -0.001) {
+          const deficit = -sectorDiffPP;
+          // 旧版板块反击公式（反击系数 ×0.5）叠加在新基数（|Δ| × 100 HP）上
+          const baseHp = deficit * (C.memberDamagePerPP || 100);
+          let takenTotal = 0;
+          for (const row of rows) {
+            const m = fighters.find(x => x.id === row.memberId);
+            const hpLoss = Math.max(1, Math.round(baseHp * (sb.atkCoef || 1) * 0.5));
+            const cur = m.hp == null ? C.memberMaxHp : m.hp;
+            const take = Math.min(cur, hpLoss);
+            m.hp = Math.round(cur - take);
+            row.hpLoss = (row.hpLoss || 0) + take;
+            row.hpAfter = m.hp;
+            state.stats.totalTaken = round2(state.stats.totalTaken + take);
+            takenTotal += take;
+          }
+          lines.push('🩸 板块魔王「' + sb.name + '」反击！团队跑输 ' + sb.sector + ' 板块 ' + deficit.toFixed(2) + 'pp，'
+            + '每名队员 HP 按 |Δ|×100 × 反击系数 ' + (sb.atkCoef || 1).toFixed(2) + ' ×0.5 扣除（共 -' + Math.round(takenTotal) + ' HP）。');
+        }
+        // 板块魔王机制（仅保留战报提示）
+        if (sb.mechanic === 'bounce') lines.push('🌀 【醉卧沙场】受击反弹眩晕：下回合全团输出 -50%（1回合）。');
+      }
+    }
+
+    // 板块魔王反击可能把 HP 打到 0：补做清盘判定（圣光复活优先）
+    for (const m of fighters) {
+      if (m.status !== 'active') continue;
+      if ((m.hp || 0) > 0) continue;
+      const cls = classById(m.classId);
+      const row = rows.find(r => r.memberId === m.id);
+      if (cls.reviveOnce && !m.reviveUsed) {
+        m.reviveUsed = true;
+        m.hp = C.memberMaxHp;
+        row.revived = true;
+        lines.push('✨ 圣光降临！' + m.name + ' 满血原地复活！');
+      } else {
+        m.status = 'liquidated';
+        m.active = false;
+        m.hp = 0;
+        m.liquidationCount++;
+        row.liquidated = true;
+        row.afterPowerNav = 0;
+        lines.push('☠️ ' + m.name + ' 血量归零，心态崩盘清盘退场！');
+      }
+    }
+
     // 结算后推进记录
     state.settledDates.push(date);
     state.settledCount++;
+    state.totalSettledDays = (state.totalSettledDays || 0) + 1;
+    // v2.2：每 14 个交易日（跨周目累计）自动休整，全员 HP 回满（原有牧师/计策回血照常生效）
+    if (state.totalSettledDays > 0 && state.totalSettledDays % 14 === 0) {
+      for (const m of state.members || []) { if (m.status !== 'liquidated') m.hp = C.memberMaxHp; }
+      for (const row of rows) {
+        const m = fighters.find(x => x.id === row.memberId);
+        if (m && m.status !== 'liquidated') row.hpAfter = m.hp;
+      }
+      lines.push('🌙 季度休整：累计已满 ' + state.totalSettledDays + ' 个交易日，全员 HP 自动回满 ' + C.memberMaxHp + '！');
+    }
     state.renown += 2 + Math.floor(state.stats.totalDamage / 12) + (fullSquad ? 1 : 0);
     if (state.tacticSelected) state.tacticCharges = Math.max(0, state.tacticCharges - 1);
 
     const report = {
       date, chapter: state.chapter,
       source: state.snapshot.source,
-      sse: sseChg, star: starChg,
-      ssePrice: state.snapshot.indices.sse.price,
-      starPrice: state.snapshot.indices.star.price,
+      // A3：动态魔王涨跌幅（按 activeBosses）
+      indexChg: Object.fromEntries((state.activeBosses || []).map(id => [id, benchmark[id] || 0])),
+      // 兼容旧字段
+      sse: benchmark.sse || 0, star: benchmark.star || 0,
+      ssePrice: state.snapshot.indices.sse ? state.snapshot.indices.sse.price : 0,
+      starPrice: state.snapshot.indices.star ? state.snapshot.indices.star.price : 0,
+      activeBosses: [...(state.activeBosses || [])],
+      sectorBoss: state.sectorBossOfWeek,
+      sectorRelicDropped,
       formation: formation.id, synergies, hotSectors: [...hotSectors],
       rows, lines, bossDamage, bossTakenWan, teamHeal, crits: critsToday,
-      bossHpAfter: { sse: state.bosses.sse.hp, star: state.bosses.star.hp }
+      bossHpAfter: Object.fromEntries((state.activeBosses || []).map(id => [id, state.bosses[id] ? state.bosses[id].hp : 0]))
     };
     state.history.push(report);
 
     const survivors = activeMembers(state);
-    if (state.bosses.sse.hp <= 0 && state.bosses.star.hp <= 0) {
+    const activeIds = state.activeBosses || [];
+    const allDead = activeIds.length > 0 && activeIds.every(id => state.bosses[id] && state.bosses[id].hp <= 0);
+    if (allDead) {
       state.phase = 'victory';
       state.renown += 25;
     } else if (!survivors.length || state.settledCount >= C.maxDays) {
@@ -862,10 +1347,11 @@
     m.powerNav = 1;
     m.prevPowerNav = 1;
     m.warLoss = 0;
+    m.hp = C.memberMaxHp;
     m.reviveUsed = false;
     m.status = 'active';
     m.active = false;
-    return { ok: true, msg: m.name + ' 已重新募资 100 万，净值回归 1.0000（需重新勾选出战）。' };
+    return { ok: true, msg: m.name + ' 已重新募资 100 万，净值回归 1.0000、HP 回满 10000（需重新勾选出战）。' };
   }
 
   function autoBuild(state, memberId) {
@@ -1159,6 +1645,33 @@
     persistNow();
   }
 
+  // ===== v2.2 每日登录赠送声望（可累计，漏登按天补发，最多累计 dailyLoginMaxDays 天）=====
+  function localDateKey(d) {
+    const dt = d instanceof Date ? d : new Date(d);
+    const y = dt.getFullYear();
+    const mo = String(dt.getMonth() + 1).padStart(2, '0');
+    const da = String(dt.getDate()).padStart(2, '0');
+    return y + '-' + mo + '-' + da;
+  }
+  function claimDailyLogin(state, now) {
+    if (!state) return { ok: false, days: 0, amount: 0, msg: '无存档' };
+    const today = localDateKey(now || new Date());
+    if (state.lastLoginDate === today) return { ok: false, days: 0, amount: 0, msg: '今日登录声望已领取' };
+    let days = 1;
+    if (state.lastLoginDate) {
+      const last = new Date(state.lastLoginDate + 'T00:00:00');
+      if (!isNaN(last.getTime())) {
+        const diff = Math.round((new Date(today + 'T00:00:00').getTime() - last.getTime()) / 86400000);
+        days = diff > 0 ? diff : 1;
+      }
+    }
+    days = Math.max(1, Math.min(days, C.dailyLoginMaxDays || 30));
+    const amount = days * (C.dailyLoginRenown || 30);
+    state.renown = (state.renown || 0) + amount;
+    state.lastLoginDate = today;
+    return { ok: true, days, amount, msg: '🎁 每日登录赠送声望 +' + amount + '（累计 ' + days + ' 天）' };
+  }
+
   return {
     C, D, createGame, createMember, renameMember, toggleActive, reviveMember,
     setStance, setFormation, setCaptain, upgradeTech, setHotSectors, techCost,
@@ -1171,6 +1684,9 @@
     exportCSV, migrateState,
     loadMeta, saveMeta, commitRun, saveRun, loadRun, clearRun, hydrate,
     stockByCode, addCustomStock, syncCustomStocks, classById, bossById, tacticById, activeMembers,
+    tradeBuyWithMeta, rarityOf, rarityAll, RARITY_TIERS,
+    createReplay, replayBuy, replaySell, replayNav,
+    claimDailyLogin, localDateKey,
     navStr, signed, round2, round4, clamp
   };
 });

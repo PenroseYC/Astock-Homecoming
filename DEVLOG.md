@@ -114,8 +114,6 @@
 ## 2026-12-30 · v1.1.0（纯净版发布）
 
 **本次阶段：v1.1.0 交互与养成大版本**
-
-1. **头像系统修复与落地**：修复 `js/portraits.js` 的 onerror 兜底顺序（先移除 img 导致 fallback 永不显示）与 BASE 路径解析（`assets/portraits/` 误算为 `js/assets/portraits/`）；补齐 `.portrait-*` CSS。8 张日漫风立绘（6 职业 + 双魔王）正式生效，支持色相偏移区分同职业多队员。
 2. **实时指数看板**：顶栏新增上证指数/科创50 实时 chip（价格+涨跌额+涨跌幅，红绿分色）；K线黑山双魔王卡新增 `.index-quote` 行情条（含报价时间），原 tag 改为「今日结算基准」。
 3. **全市场股票池**：server 新增 `/api/search`（东财 suggest，沪深主板/科创/创业板全 A 股，过滤 ST/退市/北交所）与 `/api/quotes`（自定义股批量行情）；东财行业 f100 → 游戏 11 板块映射（未命中保留原行业名）。前端新增自选股注册表（`state.extraStocks` 随存档持久化）、全市场搜索 UI、⭐自选标记、行业列。
 4. **交易体验**：搜索框移至买入表单上方；输入防抖 300ms + IME 组字冻结（composition 期间不重绘）；回车选第一条结果；快捷仓位按钮（全仓/半仓/1/3仓/1/4仓，自动算手数含佣金校验）；卖出侧新增半仓按钮。
@@ -125,3 +123,220 @@
 8. **存档本地化**：新增 `GET/POST /api/save`，存档权威副本写 `data/save.json`（原子写、10MB 上限）；localStorage 降级为启动缓存，旧档自动迁移；engine 新增 `hydrate()`。
 9. **等级系统扩容（娱乐向）**：上限 10 → 500 级；经验曲线软上限（前 50 级线性、之后固定 1250 XP/级，全程约 59.3 万 XP）；成长收益递减（输出趋近 +30%、承伤 -15% 封顶）；天赋点每 5 级 1 点（满级 100 点）；称号 5 阶 → 26 阶（每 20 级，带图标与 8 档 tier 分色徽章）；出战保底 10 XP（xpDailyBase）。
 **验证**：`node --check` 全部通过；`node tests/engine.test.js` 11/11 通过；`/api/search`（茅台/科创）、`/api/quotes`（600519/688981/300750/002410）、`/api/save` GET/POST 回环实测正常；腾讯直连报价时间推进验证（14:52:12 → 14:53:18）。
+
+## 2026-12-30 · v1.1.x 速赢包 + v1.2 战术分析（已完成）
+
+**本次阶段：速赢包 Q1-Q3 + v1.2 A1-A6 全量落地**
+
+### 速赢包
+1. **Q1 个股K线图**：新增 `js/indicators.js`（RSI/MACD/ADX/BOLL/ATR/量比纯函数模块）+ `js/kline.js`（SVG 蜡烛图+量柱+MA5/20）；`market.js` 加 `fetchKlines`/`fetchIndicators` 10min 缓存；交易台股票池每行加 📈 按钮 + 买入表单上方 K 线面板；离线演示优雅降级。
+2. **Q2 CI**：`.github/workflows/ci.yml`（node --check 全 JS + py_compile + engine/indicators 双测试 + gitleaks 密钥扫描）；README 加 CI 徽章。
+3. **Q3 战报分享卡**：新增 `js/share.js`，Canvas 1024×576 深色战报卡（双魔王血条对比 + 队员立绘 + TOP1 输出 + 金句 + 仓库水印），结算弹窗一键下载 PNG。
+
+### v1.2 战术分析
+4. **A1 战术雷达**：`server.py` 新增 `/api/indicators?code=`（numpy 实现六指标，返回 latest + 30 根序列）；前端 SVG 六边形雷达图 + 六维指标表；服务端不可用时 `fetchIndicatorsLocal` 用 js/indicators.js 本地降级。
+5. **A2 鉴宝报告**：交易台 🔍 按钮 → 五维体检卡（趋势/动量/位置/烈度/兵力 → S/A/B/C/D 评级 + 建议仓位）；战斗联动——RSI<30 买入的仓位 `lot.blessing` 次日输出 +1.5%/只（上限3），D级持仓 `lot.grade` 承伤 +0.8%/只（上限3）；`engine.test.js` 新增平衡用例（输出≤基线×1.15）。
+6. **A3 魔王轮换**：`data.js` BOSSES 扩到 5 名（新增中证1000「千军千魔」/创业板指「创指狂徒」/沪深300「白马重骑」）；`server.py` INDEX_SECIDS 补 3 个指数；`engine.js` `pickWeeklyBosses` 按 ISO 周种子随机选 2 名值守（同周同魔王），机制差异化（中小票联动/早狂暴/红利减免）；旧存档 `activeBosses` 缺失时默认经典双魔王。
+7. **A4 阶段立绘**：`portraits.js` 新增 `BOSS_PHASE_FILES`（狂暴/终局），`ui.js` 按血量比例选图，缺失自动回退基础立绘。
+8. **A5 音效+走势线**：新增 `js/sfx.js`（Web Audio 合成买入/卖出/暴击/升级/魔王受伤/胜负音效，无素材）；持仓浮盈列 hover 显示 20 日迷你 sparkline；设置加 🔊 静音开关（localStorage）。
+9. **A6 成就扩充**：成就从 17 → 27 项，新增千股斩（50只不同股票）/鉴宝宗师（S级×10）/抄底猎手（RSI<30盈利卖出×5）/驭风者（7日正收益）/四面楚歌（4魔王）/铁公鸡（手续费<100通关）/百战老兵（Lv100）/三百年道行（Lv300）/千万身家（1000万）/七连阳（7连胜）。
+
+**验证**：`node --check` 全部通过；`node tests/engine.test.js` 12/12 通过（新增 A2 平衡用例）；`node tests/indicators.test.js` 15/15 通过；`/api/indicators` 实测茅台返回 RSI 69.95 / ADX 47.94 / ATR% 1.89 / 量比 1.70。
+
+## 2026-12-30 · v1.3 社交与可达性（已完成）
+
+**本次阶段：S1-S5 全量落地**
+
+1. **S1 策略卡牌回测沙盘**：新增 `js/strategies.js`（4 张经典策略卡：海龟突破/双均线/RSI回摆/ATR吊灯，纯函数信号生成 + 净值回测模拟）；军师卡槽 UI（30声望解锁，装备/卸下/换卡）；`compareWithStrategist` 对比成员净值 vs 军师净值；`tests/strategies.test.js` 13 用例全绿。
+2. **S2 公会侦察兵**：全市场信号扫描（基础池36只+自选股，并发8批拉指标）；三重信号筛选（金叉≤3日 + 量比>1.5 + 布林破轨>0.85）+ 评分排序；5声望消耗 + 30分钟缓存；点击矿脉直接跳转该股买入界面。
+3. **S3 英文界面**：新增 `js/i18n.js`（中英字典 ~200 条，T() 插值 + data-i18n 静态替换）；顶栏 🌐 切换按钮；localStorage 持久化；数字/日期用 Intl 格式化。
+4. **S4 PWA + 移动端**：`manifest.json` + `sw.js`（静态资源缓存优先，API 不缓存，断网兜底 index.html）；移动端断点优化（按钮≥44px、表格横向滚动、面板单列、触控友好）。
+5. **S5 赛季名人堂**：名人堂面板（当前挑战 + 历史最佳对比）；Canvas 800×400 战绩卡 PNG 导出（章节/天数/总输出/存活队员/称号墙/仓库水印）。
+
+**验证**：`node --check` 全部通过；`node tests/engine.test.js` 12/12 + `tests/strategies.test.js` 13/13 + `tests/indicators.test.js` 15/15 全绿。
+
+## 2026-12-30 · v2.0 大版本（已完成）
+
+**本次阶段：B1-B3 全量落地**
+
+1. **B1 板块魔王团本**：`data.js` 新增 `SECTOR_BOSSES` 12 大板块魔王（白酒醉卧沙场/芯片纳米暴君/新能源锂海狂潮/银行金库巨兽/券商佣兵统帅/医药神农毒娘/消费烟火霸主/红利长青树王/AI算力算力魔神/软件代码帝王/中特估国资守护神/金融资本巨鳄），每名带差异化机制描述；`server.py` 新增 `/api/sectors`（板块指数=成分股等权平均涨跌，规避东财板块接口不稳定）；`engine.js` 每章随机 1 名板块魔王（固定周种子，已通关的排除），结算时全团按板块超额收益输出/承伤，通关掉落「板块圣物」——持有对应板块股票时全团输出永久 +5%；集齐 12 圣物解锁隐藏周目「万剑归宗」；UI 板块魔王卡（血条+成分股今日涨跌+圣物列表）。
+2. **B2 装备稀有度**：`RARITY_TIERS` 五阶（白凡铁/绿精工/蓝秘银/紫史诗/金传说）按成交额映射（无市值接口用成交额近似）；持仓表加品阶色点列；品阶加成：输出 +0~3%，紫金装波动代价每只 +1% 承伤（上限 10%）。
+3. **B3 时光回放**：`engine.js` 新增 `createReplay/replayBuy/replaySell/replayNav` 纯函数迷你周目（与主存档完全隔离）；UI ⏳时光本弹窗——任意股票近 20 个交易日独立回测，按日推进/买入/卖出，实时显示净值/累计收益/最大回撤/交易记录；入口加在顶部动作行。
+
+**验证**：`node --check` 全部通过；`node tests/engine.test.js` 12/12 + `tests/strategies.test.js` 13/13 + `tests/indicators.test.js` 15/15 全绿；`/api/sectors?sector=消费` 实测返回 `{chgPct: 1.38, price: 367.3, members: 5}`。
+
+## 全部路线图完成 · 最终状态
+
+- **速赢包**：Q1 K线图 / Q2 CI / Q3 分享卡 ✅
+- **v1.2**：A1 战术雷达 / A2 鉴宝 / A3 魔王轮换 / A4 阶段立绘 / A5 音效+走势线 / A6 成就27项 ✅
+- **v1.3**：S1 策略卡牌 / S2 侦察兵 / S3 i18n / S4 PWA / S5 名人堂 ✅
+- **v2.0**：B1 板块团本 / B2 装备稀有度 / B3 时光回放 ✅
+
+**测试矩阵**：`engine.test.js` 12 用例 + `strategies.test.js` 13 用例 + `indicators.test.js` 15 用例 = **40 用例全绿**。
+**新增文件**：`js/indicators.js`、`js/kline.js`、`js/share.js`、`js/sfx.js`、`js/i18n.js`、`js/strategies.js`、`manifest.json`、`sw.js`、`.github/workflows/ci.yml`、`tests/indicators.test.js`、`tests/strategies.test.js`。
+**server 新增接口**：`/api/indicators`（六指标）、`/api/sectors`（板块聚合指数）。
+
+## 2026-12-30 · 路线图后修复与体验优化（已完成，已提交）
+
+**本次阶段：稳定性修复 + 布局重排 + 股票池扩容**
+
+1. **渲染崩溃修复**（`185faae`）：`portraits.js` 的 `HUES` 数组在 A4 阶段立绘改造中被误删 → `render()` 画魔王卡时抛 `ReferenceError: HUES is not defined`，三大面板全空。恢复数组；`migrateState` 为旧存档自动补齐 `activeBosses`（按周种子）与 `sectorBossOfWeek` 血量，旧档秒恢复。
+2. **三栏布局按工作流重排**（`cb4fb3c`）：左栏战场（魔王卡+板块魔王+快讯+结算）；中栏新增「公会作战室」子标题（阵型/计策/军师/侦察归到花名册下）；右栏新增「选股分析」子标题（鉴宝+战术雷达紧跟股票池）；名人堂从竖栏移入「组合总览」弹窗（新增 `#hall-modal`）。
+3. **自选股指标 400 修复**（`672fceb`）：`load_stock_codes()` 合并 `data/save.json` 的 `run.extraStocks`，自选股（301078/601138 等）的 `/api/history`、`/api/indicators` 不再 400，鉴宝/K线/雷达恢复正常。
+4. **分析加载骨架屏 + 重试**（`1c083ae`）：鉴宝/雷达/K线加载中显示 spinner + shimmer 骨架屏与耗时提示；失败显示错误信息 + 重试按钮。验证：失败请求不写缓存（重试必走网络）、成功请求缓存 10 分钟（重复点击秒出）。
+5. **股票池扩容 36 → 302**（`5083844`）：`server.py` 从新浪拉沪深300成分股（`fetch_hs300_list`，3 页 × 100，24h 磁盘缓存 + 30 天旧名单兜底）；`load_stock_codes()` 合并名单；新增 `/api/universe`；前端 `fetchUniverse()` 启动时拉取并存 `state.universe`；`buildStockPool()` 统一去重（基础36+沪深300+自选）；`stockByCode` 可解析新成员（验证 601398 工商银行）；302 只全量快照 1.8s。
+
+**验证**：`node --check` 全部通过；40 个测试用例全绿；`/api/universe` 返回 300 只、`/api/market` 返回 302 只；headless Edge 截图确认三栏内容正常渲染。
+
+## 2026-12-30 · v2.1 侦察兵多指数扫描（已完成）
+
+**本次阶段：侦察兵扫描范围可选 + 扫描进度过场（已完成并提交）**
+
+- **目标**：侦察兵支持选择扫描范围——我的股票池 / 沪深300 / 中证500 / 科创100 / 科创50 / 上证50；增加等待过场（进度条 + 实时计数）与取消按钮。
+- **服务端**（`server.py`）：新增 `INDEX_CONSTITUENTS` 注册表与 `fetch_sina_node_items`/`fetch_kc100_items`/`load_constituents`（新浪节点 JSON + 科创100 HTML 成分页解析，24h 磁盘缓存 + 30 天旧名单兜底）；新增 `/api/constituents?index=...`；`/history`、`/indicators` 增加 `code_to_secid` 兜底，任意指数成分股都能查指标（实测 600004/688002/601088 均返回真实 K 线与六指标）。
+- **前端数据层**（`js/market.js`）：新增 `fetchConstituents(indexKey)`。
+- **前端 UI**（`js/ui.js` + `index.html` + `css/style.css`）：侦察兵重写——`SCOUT_UNIVERSES` 六范围、每个范围独立结果缓存（30 分钟 TTL）、批量 8 并发扫描、`scoutProgress` 实时进度；新增 `#scout-overlay` 全屏过场浮层（进度条 + 已分析/已发现计数 + 百分比 + 取消按钮），`scout-index` 范围切换与 `scout-cancel` 取消绑定；卡片内嵌 `.scout-progress-inline` 迷你进度条。
+- **验证**：`node --check` 全部通过；`node tests/engine.test.js` 12/12 + `tests/strategies.test.js` 13/13 + `tests/indicators.test.js` 15/15 = **40 用例全绿**；`/api/constituents` 五指数实测返回 hs300=300 / zz500=500 / kc100=100 / kc50=50 / sh50=50，非法 index 返回 400；`/api/history`、`/api/indicators` 对非池内成分股（600004 白云机场、688002 睿创微纳、601088 中国神华）经 `code_to_secid` 兜底正常返回；`/api/market` 腾讯主源正常。
+
+## 2026-12-30 · 轮换/板块魔王立绘就位（v2.1）
+
+**需求**：轮换副本的 boss 没有头像，需要生图提示词让用户生成后放入。
+
+- **约定发现**（`js/portraits.js`）：`srcFor` 对任意魔王 id 按 `boss_<id>.png` 自动发现立绘，无需登记；阶段立绘按 `boss_<id>_enraged.png` / `boss_<id>_final.png` 约定，缺失时经 `<img onerror>` 两级回退「阶段图 → 基础图 → SVG」。
+- **板块魔王卡补立绘位**（`js/ui.js`）：`renderSectorBoss` 新增 72px `.boss-portrait[data-boss]`，让板块魔王也能吃行情涨跌的反应动画。
+- **文档**（`assets/portraits/README.md`）：补全 15 只新魔王（3 轮换 + 12 板块）的文件名对照表与统一生图提示词模板。
+- **用户生成并放入的 15 张 PNG**（1024×1024，`boss_zz1000/gem/hs300` + `boss_baijiu/chip/newenergy/bank/broker/pharma/consumer/dividend/ai/software/zhongte/finance`）。
+- **验证**：21 张 `boss_*.png` 全部为合法 1024×1024 PNG；17 个魔王 id（5 只 BOSSES + 12 只板块）经 `srcFor` 映射后对应文件全部存在；HTTP 静态服务全部 200；headless Edge 截图确认本周值守「千军千魔」「白马重骑」与板块魔王「算力魔神」三张立绘在页面正常显示。
+
+## 2026-12-30 · 修复：新立绘放入后网页不刷新
+
+**现象**：立绘文件已放入 `assets/portraits/`，但浏览器里仍显示旧 SVG 占位。
+
+**根因**：`sw.js` 的 Service Worker 对静态资源采用 **cache-first**（缓存优先），且缓存名 `battlestock-v2.0` 从未随版本升级——浏览器一直从旧缓存取 `js/portraits.js`（还是不含 `boss_<id>.png` 约定逻辑的旧版）。另外 `server.py` 对 JS/CSS 返回 `Cache-Control: public, max-age=3600`（1 小时强缓存），也拖慢更新。
+
+**修复**：
+- `sw.js`：缓存名升级 `battlestock-v2.0 → v2.1`；JS/CSS/JSON 改为 **network-first**（`fetch(cache:'no-store')` 绕过 HTTP 缓存，成功即刷新缓存，断网回退）；install 阶段用 `cache:'reload'` 拉最新资源；HTML network-first、图片 cache-first 保持不变。
+- `server.py`：`_cors()` 支持 `no_store` 参数避免静态资源出现重复 Cache-Control 头；静态资源策略改为 HTML `no-store`、JS/CSS/JSON `no-cache`、图片等 `public, max-age=86400`。
+- `index.html`：CSS 与全部 13 个 JS 引用加 `?v=2.1` 查询参数——旧 SW 对带 query 的 URL 缓存未命中，会直接走网络拿最新脚本，首刷即可生效。
+- `js/main.js`：已有 SW 控制时监听 `controllerchange`，新 SW 接管后自动刷新一次页面（首次访问不触发）。
+
+**验证**：`node --check sw.js js/main.js` + `py_compile server.py` 通过；响应头实测 JS/CSS `no-cache`、PNG `max-age=86400`、API `no-store`（不再重复头）；headless Edge 新 profile 加载后 DOM 中已渲染 `boss_ai.png`、`boss_hs300.png`、`boss_zz1000.png` 立绘；profile 的 CacheStorage 确认缓存名为 `battlestock-v2.1`（旧缓存已删），立绘已进入运行时缓存。
+
+## 2026-12-30 · 侦察兵免费化 + 筛选栏 + 红涨绿跌
+
+**需求**：公会侦察兵不要声望、免费使用；基础范围包含科创50；要有筛选栏；可按用户选择切换各种股指（沪深300/上证50/科创100 等），不要预缓存、选择后再拉取分析并给出等待界面；另外修复「红涨绿跌」配色。
+
+**侦察兵改造**（`js/ui.js` + `css/style.css`）：
+- **免费**：删除 `SCOUT_COST` 检查与扣声望逻辑，按钮改为「🔭 开始侦察」，卡片标注「免费信号扫描」，不再调用 `saveRun`。
+- **基础含科创50**：`scoutPoolFor` 在「我的股票池」范围扫描时按需拉取 `kc50` 成分股并合并去重（点击时才拉取，不预缓存）；指数范围仍按需调用 `/api/constituents`，等待浮层 `#scout-overlay`（进度条+计数+百分比+取消）保留。
+- **筛选栏**：扫描保留全部有指标数据的股票（不再只留 score≥4 的前 12 条）；结果上方新增筛选行——信号多选 chip（金叉/放量/破轨/RSI50-75，AND）、最低评分（≥4 矿脉 / ≥2 关注 / 不限）、评级（S/A/B/C/D）、板块下拉、排序（综合评分/涨幅/RSI/量比）；结果最多显示 60 只并提示匹配数；无匹配给出放宽提示。
+- **矿脉可买入**：指数成分股不在交易台池内时，点击矿脉自动 `addCustomStock` 登记为自选并 `fetchQuotes` 补拉行情；新增 `buyCodeSelected` 跨 render 保持买入下拉选中值（修掉异步加载 K 线后选中被重置的问题）。
+- 筛选状态变化走 `data-act="scout-filter"`（点击）与 `data-act="scout-opt"`（change 事件，含 `#buy-code` 同步）。
+
+**接口基址修复**（`js/main.js`）：存档里的 `proxyBase` 固定为 8765，换端口（如 8766）访问时所有请求都会打到旧端口的旧进程（旧进程没有 `/api/constituents`，返回 index.html 导致成分股名单为空）。改为：localStorage 显式覆盖 > 同源 `location.origin + '/api'` > 仅 `file://` 才回退存档/默认地址；成分股拉取失败时 toast 明确提示「请确认服务端已更新并重启 server.py」。
+
+**红涨绿跌配色**（`css/style.css`）：`.pnl-up` 红 `#c0392b` / `.pnl-down` 绿 `#177a4b`；顶栏指数 chip 与魔王行情条 `.up` 红字浅红底、`.down` 绿字浅绿底；涨跌反应光晕（react-up 红光、react-down 绿光）；台词气泡 good 红 / bad 绿；删除未使用的 `.pnl-up.good`。K 线与分享卡原本已是红涨绿跌。
+
+**验证**（真实服务端 + headless Edge CDP 实点）：
+- 语法检查全通过；`engine.test.js` + `strategies.test.js` 13/13 + `indicators.test.js` 15/15 全绿。
+- 点击「科创50 → 开始侦察」：扫描 50 只完成，等待浮层扫描期间可见；筛选栏 4 个信号 chip、4 个下拉齐全；声望 7 → 7 未扣；筛选交互实测：不设门槛全部 50 只、只勾金叉 3 只、切排序生效。
+- 点击矿脉「西部超导 688122」（不在交易台池）：自动登记自选 + 补拉行情，买入下拉选中值保持 688122（跨异步 render 不再被重置）。
+- 「我的股票池」扫描分析 339 只（含科创50 成分股），声望 7 → 7。
+- 计算样式：`.pnl-up` = rgb(192,57,43) 红，`.pnl-down` = rgb(23,122,75) 绿，涨的指数 chip 背景 rgb(255,217,207) 浅红。
+- ⚠️ 用户本机 8765 端口若仍是旧 `server.py` 进程，需重启才能使用 `/api/constituents` 的指数扫描（前端已给出明确 toast 提示）。测试期间误加的 688122 自选已从 `data/save.json` 中移除还原。
+
+## 2026-12-30 · 修复：鉴宝/雷达「指标数据不足 / 指标不可用」
+
+**现象**：点击交通银行 601328 的 🔍 鉴宝与 📡 战术雷达，分别报「指标数据不足，暂无法评级」「指标不可用」。
+
+**根因**（服务端日志 + 直连探测确认）：
+- 侦察兵批量扫描约 800 次 K 线请求后，腾讯前复权 K 线接口 `fqkline` 返回 **HTTP 501（腾讯 WAF 拦截页）**，而 `/api/history` 在 21:57 仍返回 502；
+- 备用源东方财富当前从本机网络间歇性 `Remote end closed connection`（curl 实测也不稳定），且服务端 UA 带自定义 `BattleStockRPG/2.0` 容易被拒；
+- 前端降级链（服务端指标 → `/api/history` 本地算指标）两条都断，最终只显示笼统的「数据不足」。
+
+**修复**（`server.py`）：
+- **多级 K 线回退**：腾讯前复权 `fqkline` → 腾讯**不复权** `kline/kline`（实测 WAF 只拦了 fqkline，不复权接口可用）→ **新浪日 K** `CN_MarketData.getKLineData`（实测可用）→ 东方财富（保留）。
+- **限速防封**：新增全局 `_pace_tencent_kline()`（`threading.Lock` + 请求发起间隔 ≥0.2s，约 5 req/s），避免再次被 WAF 限流。
+- **UA 改为标准浏览器 UA**（去掉 `BattleStockRPG/2.0`），改善新浪/东财兼容性。
+
+**前端**（`js/ui.js`）：侦察兵并发 `BATCH 8 → 4` 并每批间隔 120ms；鉴宝/雷达失败时显示真实原因（上游不可用/被限流请稍后重试），不再一律提示「指标数据不足」；`sw.js` 缓存与 `index.html` 资源版本升到 **v2.3**。
+
+**验证**：`/api/indicators?code=601328&limit=120` → 200（RSI 66.4 / ADX 20.9 / 收盘 9.18 / 120 根，日志显示 fqkline 501 后自动走不复权接口）；`/api/history?code=601328&limit=5` → 200（最新 2026-12-30 收 9.18）。语法检查 + 测试套件通过。已重启 8765 服务（新 PID）。
+
+## 2026-12-30 · v2.2 规则重做：每日登录声望 + 团队血量战斗
+
+**需求**：每天登入自动赠送 30 声望（可累计）；BOSS 血量太厚，改为「团队涨幅 > 指数 → 放大伤害」；BOSS 涨、团队跌时每名队员扣个人血量（红色血条，满血 1 万，扣血 = 差值 pp × 100）；「总战斗力」绿条应显示队员组合净值。
+
+**每日登录声望**（`js/engine.js` + `js/main.js` + `js/data.js`）：
+- 新增 `claimDailyLogin(state, now)`：每天首次打开 +30 声望；漏登按天数累计补发（`dailyLoginMaxDays = 30` 上限，最多 900）；当天已领返回 `ok:false`；`state.lastLoginDate` 记 YYYY-MM-DD。
+- `main.js` boot 时自动领取并保存/提示；重开周目（newRun）继承 `lastLoginDate`，不会重复发放。
+- 初始新局 `initialRenown` 仍 60（首日登录再 +30）。
+
+**战斗规则重做**（`js/engine.js` settleDay + `js/data.js`）：
+- 新增常量：`memberMaxHp=10000`、`bossDamagePerPP=10000`、`memberDamagePerPP=100`。
+- **团队当日涨幅** = 全部出战队员组合净值合计的相对变化（等本金 1,000,000，按上日净值加权）。
+- 对每名值守魔王：`Δ = (团队涨幅 − 指数涨幅) × 100`（百分点）
+  - `Δ > 0`：BOSS 扣血 = `Δ × 10000` 点（存为万：`Δ` 万）。例：指数 −1%、团队 +1% → Δ=2 → BOSS 受 `2×10000`。
+  - `Δ < 0`：**每名**出战队员个人 HP 扣血 = `|Δ| × 100`。例：BOSS +1%、团队 −1% → Δ=−2 → 每人 HP −200（满血 10000）。
+  - 平手无事。
+- RPG 乘区（职业/等级/姿态/阵型/羁绊/科技/热点/套装的旧伤害倍率）**不再叠加到伤害/扣血**（仍计算并展示在「羁绊/状态」列）；暴击标记仍用于 XP 与成就统计。
+- 个人血量：`member.hp` 新字段（招募/老档迁移 10000）；`HP ≤ 0` 或 `powerNav ≤ 0.70` → 清盘（圣骑一次满血复活、20 声望重新募资满血回归）。牧师祷言/计策回血改为 HP（×10000）。
+- BOSS 血量下调（配合新伤害单位）：指数魔王 baseHp 15/14/14/13/16 万；12 板块魔王 11~13.5 万。旧存档 `migrateState` 按新基数等比缩放血量（保留剩余百分比）。
+- 板块魔王同口径：差值 pp × 10000 × 圣物加成 → BOSS 血量；跑输则每人 HP −|Δ|×100。
+- 战报：hit 显示「输出 xx 万」，hurt 显示「HP −xxx」；表格加 HP 当前值、回血 HP；「羁绊/状态」列替换旧乘区；`maxSingleHit` 改为单日单人输出。
+- 组合统计 `totalTaken` 单位改为 HP 点（显示 `xxxx HP`）。
+
+**UI**（`js/ui.js`）：队员卡新增红色个人血条「❤️ 队员血量 10000/10000」；绿条改为「总战斗力（组合净值）」并按组合净值 `accountNav` 显示；交易台 stat-box 改为总战斗力（组合净值）/ 队员血量 / 可用现金；魔王血条文案改「万血量」；图鉴第二节替换为新公式与说明。
+
+**迁移实测（用户当前存档）**：HP 补 10000；bosses 从旧值重标定为 sse 15 / star 14 / hs300 16 / zz1000 14；登录奖励 +30（声望 7→37，2026-12-30 已领）。**验证**：`node --check` 全通过；engine 14 项（含新规则伤害/扣血公式、每日登录 30/不重复/累计上限 900、旧档 BOSS 重标定与 HP 迁移）+ strategies 13/13 + indicators 15/15 全绿；headless DOM 确认新血条与「总战斗力（组合净值）」正常渲染。前端资源与 SW 缓存升 v2.4。
+
+## 当前进度快照（2026-12-30，v2.2）
+
+**已完成（近期收尾）**
+- 侦察兵多指数扫描完整落地：`/api/constituents` 六范围、等待浮层（进度/计数/取消）、免费、筛选栏（金叉/放量/破轨/RSI、评分、评级、板块、排序）、点矿脉自动登记自选并补行情、买入下拉跨渲染保持。
+- 15 只轮换/板块魔王立绘就位；`portraits.js` 约定 `boss_<id>.png` 自动发现与阶段图回退；板块魔王卡补立绘位。
+- 缓存修复：SW v2.2 network-first + 资源 `?v=` 版本化 + controllerchange 自动刷新；server 静态 Cache-Control 分级；API 基址优先同源。
+- 行情容灾：腾讯 fqkline 被 WAF 限流 → 腾讯不复权 + 新浪日 K 回退 + 东财；全局限速；侦察兵降并发；鉴宝/雷达真实报错。
+- 红涨绿跌配色修复（盈亏 / 指数 chip / 光晕 / 气泡）。
+- v2.2 规则重做：每日登录 +30 声望（可累计）；团队涨幅差结算 BOSS 血量；队员个人血量 10000（红条）；总战斗力绿条=组合净值；BOSS 血量重标定与旧档迁移；图鉴/战报同步。
+- 文档：PLAN.md 已更新至 v2.4 资源版本与 v2.2 规则；本 DEVLOG 持续记录。
+
+**测试与版本**
+- `tests/engine.test.js` 14 项 + `tests/strategies.test.js` 13/13 + `tests/indicators.test.js` 15/15 全绿；全部 JS `node --check` + `py_compile` 通过。
+- 前端资源 `?v=2.4`，SW 缓存 `battlestock-v2.4`；当前提交 `40332ec`。
+
+**未完成事项**（详见 PLAN.md 第五节）
+1. 待决策：RPG 旧倍率是否重新参与伤害（当前平规则不叠加，仅展示）。
+2. 待决策/适配：A3 魔王机制与 B1 板块机制在 v2.2 下只剩文案/阶段标注，需改写或确认保留。
+3. 血量恢复手段扩展（当前牧师/计策/重募）。
+4. P2：队员装备槽/连续跑赢解锁天赋点、魔王技能日历、声望经济细化+战术预设、战报复盘（按交易日筛选流水）。
+5. P3：前端自动化回归脚本固化入库、长局性能优化（分页/虚拟滚动）；一键启动脚本已具备。
+6. 发布流程提醒：静态资源改动需同步升 SW CACHE 与 `index.html ?v=`；server.py 改动需重启进程。
+
+## 2026-12-30 · v2.2.1 恢复旧倍率与魔王机制 + 14 日休整回满血
+
+**用户决策**：① RPG 旧倍率全部恢复；② 旧伤害/魔王机制依然有效，新规则只是换了基数、没换附加 buff；③ 血条沿用原有技能回血，另加「每 14 个交易日自动回满血」。
+
+**引擎**（`js/engine.js`）：
+- 指数魔王：`BOSS 基准 = Δ×10000`（万值 = Δ），再乘旧版逐队员输出倍率：`boss.dmgCoef × 职业 dmgMul[bossId] × memberMults.dmg（等级/天赋/姿态/阵型/羁绊/科技/队长/套装/热点/圣物/鉴宝） × 阶段 × 魔王机制(smallcap 1.1 / bluechip 0.8) × 专精(1.10) × 暴击(1.5)`；团队伤害 = 基准 × 各队员倍率均值，伤害按倍率占比分摊到各队员战报。
+- 队员扣血：`|Δ|×100 × boss.atkCoef × 职业 takenMul × memberMults.taken × 阶段 × 魔王机制(smallcap 1.1)`，逐队员取整（最小 1）。
+- 板块魔王：恢复旧公式，基数换成 `sectorDiffPP`：`dmg = sectorDiffPP × sb.dmgCoef × 圣物倍率 × max(1,n) × 0.6`；反击每人 `|Δ|×100 × sb.atkCoef × 0.5`。
+- 14 日休整：新增 `state.totalSettledDays`（**跨周目累计**，因单周目 maxDays=12 到不了 14）；每次结算 +1，满 14 倍数时所有未清盘队员 HP 回满，并写入战报「🌙 季度休整」。`newRun` 继承累计天数；`migrateState` 以 `settledCount` 兜底初始化。
+- 原牧师祷言/复盘奶茶回血、重新募资满血、圣骑复活逻辑保持不变（已按 HP 折算）。
+
+**UI/图鉴**（`js/ui.js`）：图鉴第二节恢复「旧倍率照常叠加」说明并列出双向倍率，补「每 14 个交易日休整回满」；战报列名恢复「倍率 / 加成」显示输出/承伤乘区与套装/抄底/D级标记。
+
+**验证**：engine 15 项（新增：旧倍率恢复后 2pp→2.62 万且法师对科创更高、跑输扣血受承伤倍率压缩、A2 抄底/D级乘区重新生效且 ≤ 基线×1.15、14 日跨周目休整回满）全绿；strategies 13/13、indicators 15/15 全绿；`node --check` 全通过。资源版本升 **v2.5**（SW `battlestock-v2.5`）。
+
+## 2026-12-30 · v2.2.1 发布：稳定性验证 + 纯净版 + GitHub
+
+**验收（隔离环境，不影响用户存档）**
+- 语法：全部 JS `node --check` + `py_compile` 通过。
+- 单元测试：engine 15 项 + strategies 13/13 + indicators 15/15 全绿。
+- 隔离服务器（项目净拷贝 + 端口 8766）API 全探：index / health / market / history / indicators / calendar / constituents(kc50,hs300) / universe / save / search(编码) / quotes / sectors 均 200；`/api/news` 因纯净副本未配置金秘钥返回 502（符合预期，游戏正常）。
+- 无头浏览器真实点击 E2E：「招募 → 买入茅台 1 手（成交 1 笔、扣款 843,160.80、成本 1568.392）→ 结算（战报显示 `vs 白马重骑 −0.98pp → HP −50`、`vs 千军千魔 +0.92pp → 输出 1.19 万`，BOSS zz1000 14→12.81）→ 下一交易日 → 刷新恢复存档（成员/已结算 1 日/声望 77 保留）」，全程 **JS 报错 0**。
+- 首轮 E2E 因脚本等待条件写错（用选项文本判断买入）误报 `trades=0`；改为轮询服务端存档确认 trades>0 后复测通过，逻辑本身无 bug。
+
+**纯净版**：另存 `F:\perject mass\battlestock-2026-12-30-v2.2.1`（无 .git/.out/data/缓存/密钥），并压缩为 `battlestock-2026-12-30-v2.2.1.zip`；解压后 `python server.py` 即可运行，快讯需自配 `config.local.json`。
+
+**GitHub**：推送当前仓库到 `PenroseYC/Astock-Homecoming`（main），更新 README（v2.2.1 亮点、新规则、架构/自检/数据声明、修正 CI 徽章地址）；发布 Release `v2.2.1` 并附纯净版 zip 与 `docs/releases/v2.2.1.md` 更新说明。P2/P3 未完成项留待下次迭代（见 PLAN.md 第五节 B/C）。

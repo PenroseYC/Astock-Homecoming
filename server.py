@@ -16,6 +16,7 @@ import hashlib
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -28,7 +29,7 @@ import jin10_mcp
 
 ROOT = Path(__file__).resolve().parent
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8765
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) BattleStockRPG/2.0"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
 STATIC_DIR = ROOT  # 前端静态文件根目录（index.html/css/js/assets）
 CACHE = {}            # url -> (fetched_at, data)   进程内短缓存
 TEXT_CACHE = {}       # (url, encoding) -> (fetched_at, text)
@@ -37,8 +38,15 @@ SAVE_FILE = ROOT / "data" / "save.json"   # 游戏存档权威副本（run + met
 DISK_CACHE_TTL = 30 * 60   # 磁盘缓存保留 30 分钟，主要服务冷启动与上游抖动
 QUOTE_TTL = 60         # 1 分钟缓存：游戏实时性与稳定性的平衡点；上游失败时才回退磁盘缓存
 
-INDEX_SECIDS = {"sse": "1.000001", "star": "1.000688"}
-INDEX_NAMES = {"sse": "上证指数", "star": "科创50"}
+INDEX_SECIDS = {
+    "sse": "1.000001", "star": "1.000688",
+    # A3 轮换副本：中证1000 / 创业板指 / 沪深300
+    "zz1000": "1.000852", "gem": "0.399006", "hs300": "1.000300",
+}
+INDEX_NAMES = {
+    "sse": "上证指数", "star": "科创50",
+    "zz1000": "中证1000", "gem": "创业板指", "hs300": "沪深300",
+}
 MARKET_CACHE = {"ts": 0, "data": None}   # /api/market 短缓存，避免频繁重建快照
 
 QUOTE_FIELDS = "f1,f2,f3,f4,f12,f13,f14,f18,f20,f21"
@@ -166,10 +174,175 @@ def log(msg):
 
 
 def load_stock_codes():
-    """从 js/data.js 读取真实股票池，保持前后端单一数据源。"""
+    """从 js/data.js 读取真实股票池，保持前后端单一数据源。
+    v1.2 修复：合并存档中的自选股（run.extraStocks），否则 /api/history、
+    /api/indicators 对自选股返回 400，鉴宝/K线/雷达全部显示"数据不足"。
+    v2.1 扩容：合并沪深300成分股（新浪名单，磁盘缓存每日更新）。"""
     text = (ROOT / "js" / "data.js").read_text(encoding="utf-8")
     pairs = re.findall(r"code:\s*'(\d{6})',\s*market:\s*'(SH|SZ)'", text)
-    return {code: ("1." if mkt == "SH" else "0.") + code for code, mkt in pairs}
+    codes = {code: ("1." if mkt == "SH" else "0.") + code for code, mkt in pairs}
+    # 合并沪深300成分股（36基础池优先保留原定义，避免覆盖 sector/board 元信息）
+    codes.update(load_hs300_codes())
+    # 合并自选股注册表（data/save.json → run.extraStocks）
+    codes.update(load_extra_stocks())
+    return codes
+
+
+HS300_LIST_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php"
+                  "/Market_Center.getHQNodeData?page={page}&num=100&sort=symbol&asc=1&node=hs300")
+HS300_FILE = ROOT / "data" / "hs300.json"   # 成分股名单磁盘缓存
+HS300_TTL = 24 * 3600                        # 名单每日更新一次（成分股半年调整一次，足够）
+
+# ===== 侦察兵扫描范围：多指数成分股注册表（v2.1）=====
+# 数据源：新浪财经（节点 JSON / 成分页 HTML）。磁盘缓存每日刷新，上游失败用旧名单兜底。
+SINA_NODE_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php"
+                 "/Market_Center.getHQNodeData?page={page}&num=100&sort=symbol&asc=1&node={node}")
+SINA_KC100_PAGE = ("http://vip.stock.finance.sina.com.cn/corp/go.php/"
+                   "vII_NewestComponent/indexid/000698.phtml")
+CONSTITUENT_TTL = 24 * 3600
+INDEX_CONSTITUENTS = {
+    "hs300": {"name": "沪深300", "kind": "node", "node": "hs300", "pages": 3, "expect": 250},
+    "zz500": {"name": "中证500", "kind": "node", "node": "zhishu_000905", "pages": 5, "expect": 450},
+    "kc100": {"name": "科创100", "kind": "html", "expect": 90},
+    "kc50": {"name": "科创50", "kind": "node", "node": "zhishu_000688", "pages": 1, "expect": 40},
+    "sh50": {"name": "上证50", "kind": "node", "node": "zhishu_000016", "pages": 1, "expect": 40},
+}
+
+
+def fetch_sina_node_items(node, pages):
+    """新浪节点成分股（JSON，分页 100）。返回 [{code, name}]。"""
+    out = []
+    for page in range(1, pages + 1):
+        req = urllib.request.Request(
+            SINA_NODE_URL.format(page=page, node=node),
+            headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn"})
+        txt = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "replace")
+        items = json.loads(txt)
+        if not items:
+            break
+        for x in items:
+            code = str(x.get("code") or "")
+            name = str(x.get("name") or "")
+            if re.fullmatch(r"\d{6}", code):
+                out.append({"code": code, "name": name})
+    return out
+
+
+def fetch_kc100_items():
+    """科创100（000698）成分股：新浪成分页 HTML 解析。返回 [{code, name}]。"""
+    req = urllib.request.Request(SINA_KC100_PAGE,
+                                 headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn"})
+    txt = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "replace")
+    out = []
+    for row in re.findall(r"<tr[^>]*>(.*?)</tr>", txt, re.S):
+        m = re.search(r'<td><div align="center">(\d{6})</div></td>\s*<td><div align="center">(.*?)</div></td>', row, re.S)
+        if not m:
+            continue
+        code = m.group(1)
+        name = re.sub(r"<[^>]+>", "", m.group(2)).strip()
+        if re.fullmatch(r"\d{6}", code):
+            out.append({"code": code, "name": name or code})
+    return out
+
+
+def load_constituents(index_key):
+    """指数成分股名单（磁盘缓存每日刷新，30 天旧名单兜底）。返回 [{code, name}] 或 []。"""
+    spec = INDEX_CONSTITUENTS.get(index_key)
+    if not spec:
+        return []
+    cached = _disk_read("const", index_key, CONSTITUENT_TTL)
+    if cached:
+        return cached[1] or []
+    try:
+        if spec["kind"] == "node":
+            items = fetch_sina_node_items(spec["node"], spec.get("pages", 1))
+        else:
+            items = fetch_kc100_items()
+        # 去重
+        seen = set()
+        uniq = []
+        for it in items:
+            if it["code"] in seen:
+                continue
+            seen.add(it["code"])
+            uniq.append(it)
+        if len(uniq) < spec.get("expect", 20):
+            raise ValueError("%s 名单不完整（%d 只）" % (spec["name"], len(uniq)))
+        _disk_write("const", index_key, uniq)
+        log("%s 成分股名单已更新：%d 只" % (spec["name"], len(uniq)))
+        return uniq
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        stale = _disk_read("const", index_key, DISK_CACHE_TTL * 24 * 30)
+        if stale:
+            log("%s 名单拉取失败，用旧缓存兜底: %s" % (spec["name"], str(e)[:60]))
+            return stale[1] or []
+        log("%s 名单不可用: %s" % (spec["name"], str(e)[:60]))
+        return []
+
+
+
+def fetch_hs300_list():
+    """从新浪拉沪深300成分股名单（代码+名称），返回 [{code, name}]。
+    3 页 × 100 只；任一页失败即抛异常，由调用方决定回退。"""
+    out = []
+    for page in range(1, 4):
+        req = urllib.request.Request(
+            HS300_LIST_URL.format(page=page),
+            headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn"})
+        txt = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "replace")
+        items = json.loads(txt)
+        if not items:
+            raise ValueError("新浪沪深300第%d页返回空" % page)
+        for x in items:
+            code = str(x.get("code") or "")
+            name = str(x.get("name") or "")
+            if re.fullmatch(r"\d{6}", code):
+                out.append({"code": code, "name": name})
+    if len(out) < 250:
+        raise ValueError("沪深300名单不完整（%d 只）" % len(out))
+    return out
+
+
+def load_hs300_codes():
+    """沪深300成分股 → {code: secid}。磁盘缓存每日刷新；上游失败时用旧名单兜底。"""
+    def to_codes(items):
+        return {c["code"]: ("1." if c["code"].startswith("6") else "0.") + c["code"]
+                for c in items if isinstance(c, dict) and c.get("code")}
+    # 1) 磁盘缓存有效则直接用（_disk_read 返回 (ts, data) 元组）
+    cached = _disk_read("hs300", "list", HS300_TTL)
+    if cached:
+        return to_codes(cached[1])
+    # 2) 拉新名单并落盘
+    try:
+        items = fetch_hs300_list()
+        _disk_write("hs300", "list", items)
+        log("沪深300名单已更新：%d 只" % len(items))
+        return to_codes(items)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        # 3) 上游失败：用过期磁盘缓存兜底（名单半年才调一次，旧的也能用）
+        stale = _disk_read("hs300", "list", DISK_CACHE_TTL * 24 * 30)  # 30天宽容
+        if stale:
+            log("沪深300名单拉取失败，用旧缓存兜底: %s" % str(e)[:60])
+            return to_codes(stale[1])
+        log("沪深300名单不可用，仅用基础池: %s" % str(e)[:60])
+        return {}
+
+
+def load_extra_stocks():
+    """读取存档中的自选股 {code: {market, name, ...}} → {code: secid}。"""
+    try:
+        if SAVE_FILE.exists():
+            data = json.loads(SAVE_FILE.read_text(encoding="utf-8"))
+            run = data.get("run") or {}
+            extra = run.get("extraStocks") or {}
+            out = {}
+            for code, meta in extra.items():
+                mkt = (meta or {}).get("market") or ("SH" if code.startswith("6") else "SZ")
+                out[code] = ("1." if mkt == "SH" else "0.") + code
+            return out
+    except (OSError, ValueError) as e:
+        log("读取自选股注册表失败: %s" % e)
+    return {}
 
 
 def _disk_path(kind, key):
@@ -262,14 +435,21 @@ def secid_to_tx(secid):
     return ("sh" if market == "1" else "sz") + code
 
 
-def get_kline_tx(secid, limit=2, fqt=1):
-    sym = secid_to_tx(secid)
-    mode = "qfq" if fqt else ""
-    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-           "?param=%s,day,,,%d,%s" % (sym, limit, mode))
-    raw = fetch_text(url, QUOTE_TTL, "utf-8")
-    node = ((json.loads(raw).get("data") or {}).get(sym)) or {}
-    rows = node.get("qfqday") or node.get("day") or []
+KLINE_PACE_LOCK = threading.Lock()
+KLINE_LAST_CALL = [0.0]
+TENCENT_KLINE_MIN_GAP = 0.2  # 秒：腾讯 K 线请求最小间隔（约 5 req/s），避免触发 WAF 限流
+
+
+def _pace_tencent_kline():
+    """全局限速：串行化腾讯 K 线请求的发起时刻，防止短时间批量拉取被 WAF 封禁。"""
+    with KLINE_PACE_LOCK:
+        wait = KLINE_LAST_CALL[0] + TENCENT_KLINE_MIN_GAP - time.time()
+        if wait > 0:
+            time.sleep(wait)
+        KLINE_LAST_CALL[0] = time.time()
+
+
+def parse_tx_kline_rows(rows):
     out = []
     prev_close = None
     for p in rows:
@@ -283,6 +463,60 @@ def get_kline_tx(secid, limit=2, fqt=1):
             "high": num(p[3]), "low": num(p[4]), "volume": num(p[5]),
             "amount": 0.0, "amplitude": 0.0, "chgPct": chg_pct,
             "chg": chg, "turnover": 0.0
+        })
+        prev_close = close
+    return out
+
+
+def get_kline_tx(secid, limit=2, fqt=1):
+    sym = secid_to_tx(secid)
+    mode = "qfq" if fqt else ""
+    _pace_tencent_kline()
+    url = ("https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+           "?param=%s,day,,,%d,%s" % (sym, limit, mode))
+    try:
+        raw = fetch_text(url, QUOTE_TTL, "utf-8")
+        node = ((json.loads(raw).get("data") or {}).get(sym)) or {}
+        rows = node.get("qfqday") or node.get("day") or []
+        out = parse_tx_kline_rows(rows)
+        if out:
+            return out
+        log("腾讯前复权K线返回空，尝试不复权接口: %s" % sym)
+    except (ValueError, urllib.error.URLError, OSError, KeyError) as e:
+        log("腾讯前复权K线异常，尝试不复权接口: %s" % str(e)[:80])
+    # 备用：腾讯不复权日K（WAF 只拦 fqkline 时仍可用）
+    _pace_tencent_kline()
+    url2 = ("https://web.ifzq.gtimg.cn/appstock/app/kline/kline"
+            "?param=%s,day,,,%d" % (sym, limit))
+    raw2 = fetch_text(url2, QUOTE_TTL, "utf-8")
+    node2 = ((json.loads(raw2).get("data") or {}).get(sym)) or {}
+    rows2 = node2.get("day") or []
+    out2 = parse_tx_kline_rows(rows2)
+    if not out2:
+        raise ValueError("腾讯K线返回空数据: " + sym)
+    return out2
+
+
+def get_kline_sina(secid, limit=2):
+    """新浪日K（备用源）：腾讯前复权/不复权与东财均异常时使用。"""
+    sym = secid_to_tx(secid)
+    url = ("https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/"
+           "CN_MarketData.getKLineData?symbol=%s&scale=240&ma=no&datalen=%d" % (sym, limit))
+    raw = fetch_text(url, QUOTE_TTL, "utf-8")
+    arr = json.loads(raw)
+    out = []
+    prev_close = None
+    for x in (arr or []):
+        close = num(x.get("close"))
+        if not close:
+            continue
+        chg = round(close - prev_close, 2) if prev_close else 0.0
+        chg_pct = round((close / prev_close - 1) * 100, 2) if prev_close else 0.0
+        out.append({
+            "date": x.get("day", ""), "open": num(x.get("open")), "close": close,
+            "high": num(x.get("high")), "low": num(x.get("low")),
+            "volume": num(x.get("volume")), "amount": 0.0, "amplitude": 0.0,
+            "chgPct": chg_pct, "chg": chg, "turnover": 0.0
         })
         prev_close = close
     return out
@@ -370,6 +604,213 @@ def get_quotes_em(secids):
     return out
 
 
+# ===== v2.0 B1 板块魔王团本：板块指数聚合（成分股等权平均）=====
+# 方案：不用外部板块接口（东财不稳定），用已有个股日K按 sector 聚合计算板块指数
+SECTOR_BOSS_MAP = {
+    # 板块名 → 魔王配置（id, 名称, 机制）
+    '白酒': {'id': 'baijiu', 'name': '醉卧沙场', 'mechanic': 'bounce'},
+    '芯片': {'id': 'chip', 'name': '纳米暴君', 'mechanic': 'domain'},
+    '新能源': {'id': 'newenergy', 'name': '锂海狂潮', 'mechanic': 'lithium'},
+    '银行': {'id': 'bank', 'name': '金库巨兽', 'mechanic': 'vault'},
+    '券商': {'id': 'broker', 'name': '佣兵统帅', 'mechanic': 'commando'},
+    '医药': {'id': 'pharma', 'name': '神农毒娘', 'mechanic': 'poison'},
+    '消费': {'id': 'consumer', 'name': '烟火霸主', 'mechanic': 'fire'},
+    '红利': {'id': 'dividend', 'name': '长青树王', 'mechanic': 'evergreen'},
+    'AI算力': {'id': 'ai', 'name': '算力魔神', 'mechanic': 'compute'},
+    '软件': {'id': 'software', 'name': '代码帝王', 'mechanic': 'code'},
+    '中特估': {'id': 'zhongte', 'name': '国资守护神', 'mechanic': 'state'},
+    '金融': {'id': 'finance', 'name': '资本巨鳄', 'mechanic': 'capital'},
+}
+
+# 板块成分股映射（从 data.js STOCKS 的 sector 字段聚合）
+def sector_stocks():
+    """返回 {sector: [code,...]}，从 js/data.js 读取。"""
+    text = (ROOT / "js" / "data.js").read_text(encoding="utf-8")
+    # 简单正则提取 code/sector 对
+    pairs = re.findall(r"code:\s*'(\d{6})'[\s\S]*?sector:\s*'([^']+)'", text)
+    out = {}
+    for code, sec in pairs:
+        out.setdefault(sec, []).append(code)
+    return out
+
+
+def sector_index(sector, limit=30):
+    """板块指数 = 成分股当日涨跌幅等权平均 + 收盘价指数（基期=100）。
+    返回 {sector, chgPct, price, members, date}。"""
+    stocks = sector_stocks().get(sector, [])
+    if not stocks:
+        return {"sector": sector, "error": "未知板块", "members": []}
+    codes = load_stock_codes()
+    chgs = []
+    prices = []
+    for code in stocks[:20]:  # 最多取 20 只代表性成分股
+        secid = codes.get(code)
+        if not secid:
+            continue
+        try:
+            kl = get_kline(secid, limit=2)
+            if len(kl) >= 1:
+                last = kl[-1]
+                chgs.append(last.get("chgPct", 0))
+                prices.append(last.get("close", 0))
+        except Exception:
+            continue
+    if not chgs:
+        return {"sector": sector, "error": "成分股行情不可用", "members": len(stocks)}
+    avg_chg = sum(chgs) / len(chgs)
+    avg_price = sum(prices) / len(prices) if prices else 0
+    return {
+        "sector": sector,
+        "chgPct": round(avg_chg, 2),
+        "price": round(avg_price, 2),
+        "members": len(chgs),
+        "totalMembers": len(stocks),
+        "date": kl[-1]["date"] if 'kl' in dir() and kl else ""
+    }
+
+
+def all_sector_indices():
+    """全部板块指数快照（供前端魔王团本使用）。"""
+    out = {}
+    for sec in sector_stocks().keys():
+        out[sec] = sector_index(sec)
+    return out
+
+
+def indicators_for(secid, code, limit=120, fqt=1):
+    """六指标战术面板（RSI/MACD/ADX/BOLL/ATR/量比），返回最近值 + 简版序列。
+    公式均为经典公开定义；失败时上层返回 500，前端降级为演示数据。"""
+    import numpy as np  # noqa: 延迟导入，避免无 numpy 环境下整个代理起不来
+
+    klines = get_kline(secid, limit=limit, fqt=fqt)
+    if len(klines) < 30:
+        return {"code": code, "error": "历史数据不足（%d 根）" % len(klines), "klines": klines}
+    close = np.array([k["close"] for k in klines], dtype=float)
+    high = np.array([k["high"] for k in klines], dtype=float)
+    low = np.array([k["low"] for k in klines], dtype=float)
+    vol = np.array([k["volume"] for k in klines], dtype=float)
+    n = len(close)
+
+    def ema(x, p):
+        out = np.full(len(x), np.nan)
+        if len(x) < p:
+            return out
+        k = 2.0 / (p + 1)
+        out[p - 1] = np.mean(x[:p])
+        for i in range(p, len(x)):
+            out[i] = x[i] * k + out[i - 1] * (1 - k)
+        return out
+
+    def wilder(x, p):
+        out = np.full(len(x), np.nan)
+        if len(x) <= p:
+            return out
+        out[p] = np.mean(x[1:p + 1])
+        for i in range(p + 1, len(x)):
+            out[i] = (out[i - 1] * (p - 1) + x[i]) / p
+        return out
+
+    # RSI(14)
+    delta = np.diff(close, prepend=close[0])
+    gain = np.where(delta > 0, delta, 0.0)
+    loss = np.where(delta < 0, -delta, 0.0)
+    ag = wilder(gain, 14); al = wilder(loss, 14)
+    rsi_arr = np.where(al == 0, 100.0, 100 - 100 / (1 + ag / np.where(al == 0, 1, al)))
+
+    # MACD(12,26,9)
+    dif = ema(close, 12) - ema(close, 26)
+    dea = ema(np.nan_to_num(dif, nan=0.0), 9)
+    # 对 dea 用同样 EMA 但跳过前导 nan：简化为对 dif 有效段做 EMA
+    valid = ~np.isnan(dif)
+    if valid.sum() >= 9:
+        idx0 = int(np.argmax(valid))
+        seg = dif[idx0:]
+        dea_seg = ema(seg, 9)
+        dea = np.full(n, np.nan); dea[idx0:] = dea_seg
+    hist = (dif - dea) * 2
+
+    # BOLL(20,2)
+    mid = np.full(n, np.nan); upper = np.full(n, np.nan); lower = np.full(n, np.nan)
+    for i in range(19, n):
+        seg = close[i - 19:i + 1]
+        m = seg.mean(); sd = seg.std()
+        mid[i] = m; upper[i] = m + 2 * sd; lower[i] = m - 2 * sd
+
+    # ATR(14)
+    tr = np.maximum(high - low,
+                    np.maximum(np.abs(high - np.roll(close, 1)),
+                               np.abs(low - np.roll(close, 1))))
+    tr[0] = high[0] - low[0]
+    atr_arr = wilder(tr, 14)
+
+    # ADX(14)
+    up_move = np.diff(high, prepend=high[0])
+    dn_move = -np.diff(low, prepend=low[0])
+    plus_dm = np.where((up_move > dn_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((dn_move > up_move) & (dn_move > 0), dn_move, 0.0)
+    str_ = wilder(tr, 14); sp = wilder(plus_dm, 14); sm = wilder(minus_dm, 14)
+    pdi = np.where(str_ == 0, 0, sp / np.where(str_ == 0, 1, str_) * 100)
+    mdi = np.where(str_ == 0, 0, sm / np.where(str_ == 0, 1, str_) * 100)
+    dx = np.where((pdi + mdi) == 0, 0, np.abs(pdi - mdi) / (pdi + mdi) * 100)
+    dx = np.nan_to_num(dx, nan=0.0)  # 前导无效段按 0 处理，避免 wilder 传播 NaN
+    adx_arr = wilder(dx, 14)
+
+    # 量比（当日量 / 前5日均量）
+    vol_ma5 = np.full(n, np.nan)
+    for i in range(5, n):
+        vol_ma5[i] = vol[i - 5:i].mean()
+    vol_ratio = float(vol[-1] / vol_ma5[-1]) if vol_ma5[-1] else None
+
+    def last_valid(arr):
+        for v in arr[::-1]:
+            if not np.isnan(v):
+                return round(float(v), 4)
+        return None
+
+    def series_tail(arr, count=30):
+        out = []
+        for v in arr[-count:]:
+            out.append(None if np.isnan(v) else round(float(v), 4))
+        return out
+
+    # MACD 最近金叉/死叉（距今几根）
+    gold_d = dead_d = None
+    for i in range(1, n):
+        if np.isnan(dif[i]) or np.isnan(dea[i]) or np.isnan(dif[i - 1]) or np.isnan(dea[i - 1]):
+            continue
+        prev = dif[i - 1] - dea[i - 1]; cur = dif[i] - dea[i]
+        if prev <= 0 and cur > 0: gold_d = n - 1 - i
+        if prev >= 0 and cur < 0: dead_d = n - 1 - i
+
+    last_close = float(close[-1])
+    boll_pos = None
+    if not np.isnan(lower[-1]) and upper[-1] > lower[-1]:
+        boll_pos = round(float((last_close - lower[-1]) / (upper[-1] - lower[-1])), 4)
+
+    return {
+        "code": code, "secid": secid, "count": n,
+        "latest": {
+            "close": last_close,
+            "rsi": last_valid(rsi_arr),
+            "macdDIF": last_valid(dif), "macdDEA": last_valid(dea), "macdHist": last_valid(hist),
+            "macdCross": {"gold": gold_d, "dead": dead_d},
+            "adx": last_valid(adx_arr), "plusDI": last_valid(pdi), "minusDI": last_valid(mdi),
+            "bollMid": last_valid(mid), "bollUpper": last_valid(upper), "bollLower": last_valid(lower),
+            "bollPos": boll_pos,
+            "atr": last_valid(atr_arr),
+            "atrPct": round(float(atr_arr[-1] / last_close * 100), 4) if not np.isnan(atr_arr[-1]) and last_close else None,
+            "volRatio": round(vol_ratio, 4) if vol_ratio else None,
+            "ma5": last_valid(ema(close, 5)), "ma20": last_valid(ema(close, 20))
+        },
+        "series": {
+            "close": [round(float(x), 3) for x in close[-30:]],
+            "rsi": series_tail(rsi_arr),
+            "macdHist": series_tail(hist),
+            "adx": series_tail(adx_arr)
+        }
+    }
+
+
 def get_kline(secid, limit=2, fqt=1):
     global QUOTE_STATUS
     try:
@@ -377,10 +818,19 @@ def get_kline(secid, limit=2, fqt=1):
         if rows:
             QUOTE_STATUS = {"state": "ok", "detail": "腾讯证券主源", "checkedAt": cst_now().strftime("%H:%M:%S")}
             return rows
-        QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线返回空数据，已回退东方财富", "checkedAt": cst_now().strftime("%H:%M:%S")}
+        QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线返回空数据，已回退备用源", "checkedAt": cst_now().strftime("%H:%M:%S")}
     except (ValueError, urllib.error.URLError, OSError, KeyError) as e:
-        log("腾讯K线异常，回退东方财富: %s" % e)
-        QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线异常(%s)，已回退东方财富" % str(e)[:80], "checkedAt": cst_now().strftime("%H:%M:%S")}
+        log("腾讯K线异常，回退备用源: %s" % e)
+        QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线异常(%s)，已回退备用源" % str(e)[:80], "checkedAt": cst_now().strftime("%H:%M:%S")}
+    # 备用 1：新浪日K（腾讯被 WAF 限流时仍可用）
+    try:
+        rows = get_kline_sina(secid, limit)
+        if rows:
+            QUOTE_STATUS = {"state": "warn", "detail": "腾讯K线异常，当前由新浪日K备用源提供", "checkedAt": cst_now().strftime("%H:%M:%S")}
+            return rows
+    except (ValueError, urllib.error.URLError, OSError, KeyError) as e:
+        log("新浪K线异常，回退东方财富: %s" % e)
+    # 备用 2：东方财富
     return get_kline_em(secid, limit, fqt)
 
 
@@ -542,11 +992,12 @@ def build_snapshot():
 
 
 class Handler(BaseHTTPRequestHandler):
-    def _cors(self):
+    def _cors(self, no_store=True):
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Cache-Control", "no-store")
+        if no_store:
+            self.send_header("Cache-Control", "no-store")
 
     def _send(self, code, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -605,7 +1056,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = path[4:]
             if path == "/" or path == "":
                 return self._send_static("index.html")
-            if path in ("/health", "/market", "/news", "/calendar", "/history", "/save", "/search", "/quotes"):
+            if path in ("/health", "/market", "/news", "/calendar", "/history", "/save", "/search", "/quotes", "/indicators", "/sectors", "/universe", "/constituents"):
                 return self._handle_api(path, qs)
             # 其余路径按静态文件处理（css/js/assets）
             return self._send_static(path.lstrip("/"))
@@ -703,12 +1154,68 @@ class Handler(BaseHTTPRequestHandler):
             raw_code = (qs.get("code") or [""])[0].strip()
             limit = min(250, max(2, int((qs.get("limit") or ["60"])[0])))
             codes = load_stock_codes()
-            secid = INDEX_SECIDS.get(raw_code) or codes.get(raw_code)
+            secid = INDEX_SECIDS.get(raw_code) or codes.get(raw_code) or code_to_secid(raw_code)
             if not secid:
                 return self._send(400, {"error": "不在股票池中的代码: " + raw_code})
             fqt = 0 if (qs.get("fqt") or ["1"])[0] == "0" else 1
             return self._send(200, {"code": raw_code, "secid": secid, "fqt": fqt,
                                     "klines": get_kline(secid, limit=limit, fqt=fqt)})
+        if path == "/sectors":
+            sector = (qs.get("sector") or [""])[0].strip()
+            if sector:
+                return self._send(200, sector_index(sector))
+            return self._send(200, {"sectors": all_sector_indices()})
+        if path == "/universe":
+            # 沪深300成分股名单（code/name/board），供前端股票池扩容
+            cached = _disk_read("hs300", "list", HS300_TTL)
+            items = cached[1] if cached else None
+            if not items:
+                try:
+                    items = fetch_hs300_list()
+                    _disk_write("hs300", "list", items)
+                except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+                    return self._send(502, {"error": "沪深300名单不可用：" + str(e)[:80]})
+            out = []
+            for c in items:
+                if not isinstance(c, dict) or not c.get("code"):
+                    continue
+                code = c["code"]
+                board = "star" if code.startswith("68") else ("gem" if code.startswith("30") else "main")
+                out.append({"code": code, "name": c.get("name") or code,
+                            "market": "SH" if code.startswith("6") else "SZ",
+                            "board": board, "sector": "", "tag": "沪深300", "hs300": True})
+            return self._send(200, {"items": out, "count": len(out)})
+        if path == "/constituents":
+            # 多指数成分股名单（侦察兵扫描范围选择）：?index=hs300|zz500|kc100|kc50|sh50
+            index_key = (qs.get("index") or ["hs300"])[0].strip()
+            spec = INDEX_CONSTITUENTS.get(index_key)
+            if not spec:
+                return self._send(400, {"error": "未知指数: " + index_key})
+            items = load_constituents(index_key)
+            if not items:
+                return self._send(502, {"error": spec["name"] + "成分股名单不可用"})
+            out = []
+            for c in items:
+                code = c["code"]
+                board = "star" if code.startswith("68") else ("gem" if code.startswith("30") else "main")
+                out.append({"code": code, "name": c.get("name") or code,
+                            "market": "SH" if code.startswith("6") else "SZ",
+                            "board": board, "sector": "", "tag": spec["name"]})
+            return self._send(200, {"index": index_key, "name": spec["name"],
+                                    "items": out, "count": len(out)})
+        if path == "/indicators":
+            raw_code = (qs.get("code") or [""])[0].strip()
+            limit = min(250, max(30, int((qs.get("limit") or ["120"])[0])))
+            codes = load_stock_codes()
+            secid = INDEX_SECIDS.get(raw_code) or codes.get(raw_code) or code_to_secid(raw_code)
+            if not secid:
+                return self._send(400, {"error": "不在股票池中的代码: " + raw_code})
+            fqt = 0 if (qs.get("fqt") or ["1"])[0] == "0" else 1
+            try:
+                return self._send(200, indicators_for(secid, raw_code, limit=limit, fqt=fqt))
+            except Exception as e:
+                log("指标计算失败 %s: %s" % (raw_code, e))
+                return self._send(500, {"error": "指标计算失败：" + str(e)[:120]})
         return self._send(404, {"error": "未知接口: " + path})
 
     def _send_static(self, rel_path):
@@ -734,14 +1241,17 @@ class Handler(BaseHTTPRequestHandler):
         }.get(ext, "application/octet-stream")
         body = target.read_bytes()
         self.send_response(200)
-        self._cors()
+        self._cors(no_store=False)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        # 静态资源允许缓存，HTML 不缓存
+        # 静态资源缓存策略：HTML 不缓存；JS/CSS/JSON 每次协商（no-cache，避免旧脚本）；
+        # 图片等可较长缓存。配合 sw.js 的 network-first 保证更新立即生效。
         if ext == ".html":
             self.send_header("Cache-Control", "no-store")
+        elif ext in (".js", ".css", ".json", ".webmanifest"):
+            self.send_header("Cache-Control", "no-cache")
         else:
-            self.send_header("Cache-Control", "public, max-age=3600")
+            self.send_header("Cache-Control", "public, max-age=86400")
         self.end_headers()
         self.wfile.write(body)
 

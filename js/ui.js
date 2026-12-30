@@ -11,6 +11,7 @@
   let selectedMemberId = null;
   let stockKeyword = '';
   let stockSector = '';
+  let buyCodeSelected = ''; // 买入下拉当前选中的股票（跨 render 保持，避免行情刷新/异步加载重置）
   let toastTimer = null;
   let lastError = '';
   let newsFeed = null;
@@ -22,6 +23,13 @@
   let curveView = 'power'; // power | account | sse | star
   let curveMemberId = null;
   let marketSearch = null;      // {q, loading, items, error, demo}
+  let klineCode = null;         // 当前展示K线的股票代码
+  let klineData = null;         // {code, klines, loading, error, at}
+  let klineSeq = 0;             // 防竞态：异步返回时序号不一致则丢弃
+  let radarData = null;         // 战术雷达当前展示的指标数据 {code, latest, grade, ...}
+  let radarCode = null;         // 雷达当前选中的股票代码
+  let radarSeq = 0;
+  let appraiseData = null;      // 鉴宝报告缓存 {code, report}
   let tradeSearchTimer = null;  // 输入防抖：避免每个按键/拼音组字都重绘面板
   let imeComposing = false;     // 中文输入法组字期间禁止重绘，否则 IME 会被掐断
   let pendingRenderState = null; // 组字期间暂存待渲染状态，结束后补渲染
@@ -47,6 +55,11 @@
     }
   };
   function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+  // 供分享卡抽金句（避免 share.js 反向依赖 ui.js 内部）
+  const QUIPS_EXPORT = [].concat(QUIPS.member.up1, QUIPS.member.up2, QUIPS.member.up3,
+    QUIPS.member.down1, QUIPS.member.down2, QUIPS.member.down3,
+    QUIPS.boss.hurt1, QUIPS.boss.hurt2, QUIPS.boss.hurt3,
+    QUIPS.boss.smug1, QUIPS.boss.smug2, QUIPS.boss.smug3);
   function pickTier(v) {
     return v >= 5 ? 3 : v >= 3 ? 2 : v >= 1 ? 1 : v <= -5 ? -3 : v <= -3 ? -2 : v <= -1 ? -1 : 0;
   }
@@ -208,10 +221,17 @@
     </svg>`;
   }
 
-  function portrait(kind, id, fallbackSVG, idx) {
+  function portrait(kind, id, fallbackSVG, idx, phase) {
     return root.GamePortraits
-      ? root.GamePortraits.wrap(kind, id, fallbackSVG, idx)
+      ? root.GamePortraits.wrap(kind, id, fallbackSVG, idx, phase)
       : fallbackSVG;
+  }
+  function bossPhase(bs) {
+    if (!bs || !bs.maxHp) return null;
+    const r = bs.hp / bs.maxHp;
+    if (r <= 0.25) return 'final';
+    if (r <= 0.50) return 'enraged';
+    return null;
   }
 
   function hpBar(ratio, cls) {
@@ -242,28 +262,33 @@
 
   function renderBosses(state) {
     const snap = state.snapshot;
-    return D.BOSSES.map(b => {
+    // A3：只渲染本周值守的魔王（activeBosses），非值守的隐藏
+    const activeIds = state.activeBosses || D.DEFAULT_BOSSES || ['sse', 'star'];
+    const weeklySet = new Set(D.WEEKLY_BOSS_POOL || []);
+    return D.BOSSES.filter(b => activeIds.includes(b.id)).map(b => {
       const bs = state.bosses[b.id];
       const idx = snap ? snap.indices[b.id] : null;
       const q = indexQuote(state, b.id);
-      const dead = bs.hp <= 0;
+      const dead = !bs || bs.hp <= 0;
+      const isWeekly = weeklySet.has(b.id);
       return `<div class="boss-card ${dead ? 'dead' : ''}">
         ${dead ? '<div class="bench-mark">已击破</div>' : ''}
         <div class="boss-top">
-          <div class="boss-portrait" data-boss="${b.id}">${portrait('boss', b.id, bossSVG(b.id))}</div>
+          <div class="boss-portrait" data-boss="${b.id}">${portrait('boss', b.id, bossSVG(b.id), 0, bossPhase(bs))}</div>
           <div class="boss-info">
-            <h3>${esc(b.name)}</h3>
+            <h3>${esc(b.name)}${isWeekly ? ' <span class="tag gold" style="font-size:10px">本周值守</span>' : ''}</h3>
             <div class="boss-title">${esc(b.title)} · ${esc(b.indexCode)}</div>
             <div class="boss-quote">${esc(b.quote)}</div>
           </div>
         </div>
         <div class="index-quote ${q ? q.dir : ''}">${indexQuoteHTML(q)}</div>
-        <div class="hp-label"><span>魔王护盾（万战斗力）</span><span>${bs.hp.toFixed(1)} / ${bs.maxHp.toFixed(1)} 万</span></div>
-        ${hpBar(bs.hp / bs.maxHp)}
+        <div class="hp-label"><span>魔王护盾（万血量）</span><span>${bs ? bs.hp.toFixed(1) : '—'} / ${bs ? bs.maxHp.toFixed(1) : '—'} 万</span></div>
+        ${bs ? hpBar(bs.hp / bs.maxHp) : ''}
         <div class="boss-tags">
           <span class="tag good">跑赢 ×${b.dmgCoef}</span>
           <span class="tag bad">${esc(b.attackName)} ×${b.atkCoef}</span>
           ${idx ? `<span class="tag purple">今日结算基准 ${chgPct(idx.chgPct)}</span>` : ''}
+          ${isWeekly ? '<span class="tag gold">轮换副本</span>' : ''}
         </div>
       </div>`;
     }).join('');
@@ -378,6 +403,7 @@
       }
     } catch (e) { /* 无行情时稍后随轮询补齐 */ }
     E.saveRun(state);
+    buyCodeSelected = code;
     render(state);
     refocusStockSearch();
     const sel = document.getElementById('buy-code');
@@ -505,7 +531,6 @@
           `<button class="tag purple hot-tag" data-act="hot-sector" data-sector="${esc(s)}">${esc(s)} +6%</button>`).join('')}</div>`
       : '<div class="hot-row muted">📰 实时模式下，金十快讯识别到板块词会自动点亮热点加成</div>';
     return `<div class="guild-card">
-      <h4>🧭 阵型 · 羁绊 · 公会科技 <span class="muted">结算时生效</span></h4>
       <div class="formation-list">${formations}</div>
       ${hot}
       <div class="tech-list">${techs}</div>
@@ -577,7 +602,7 @@
         <div class="stat-box"><small>折算总战斗力</small><b>${money(a.totalPower)}</b></div>
         <div class="stat-box"><small>股票市值 / 现金占比</small><b>${money(a.invested)} · ${a.cashRatio}%</b></div>
         <div class="stat-box"><small>跑赢胜率 / 平均等级</small><b>${a.winRate}% · Lv.${a.avgLevel}</b></div>
-        <div class="stat-box"><small>累计输出 / 战损</small><b>${a.totalDamage.toFixed(1)} / ${a.totalTaken.toFixed(1)} 万</b></div>
+        <div class="stat-box"><small>累计输出 / 累计承伤</small><b>${a.totalDamage.toFixed(1)} 万 / ${Math.round(a.totalTaken || 0)} HP</b></div>
         <div class="stat-box"><small>最大回撤 / 手续费</small><b>-${(a.maxDrawdown * 100).toFixed(1)}% · ${money(a.totalFees, 2)}</b></div>
       </div>
       <div class="codex-section"><h3>📈 收益曲线</h3>${curveControls(state)}${curveSVG(a.curve, curveView)}</div>
@@ -628,8 +653,915 @@
       <button class="btn btn-small" data-act="export-csv" data-kind="trades">⬇️ 导出流水 CSV</button>
       <button class="btn btn-small" data-act="export-snapshot">💾 导出存档 JSON</button>
       <button class="btn btn-small" data-act="import-snapshot">📂 导入存档</button>
+      <button class="btn btn-small" data-act="open-hall">📜 名人堂</button>
       <button class="btn btn-primary" data-act="close-portfolio">关闭</button>`;
     modal.classList.remove('hidden');
+  }
+
+  // S5 名人堂弹窗（从组合总览入口打开）
+  function renderHallModal(state) {
+    const modal = document.getElementById('hall-modal');
+    if (!modal) return;
+    document.getElementById('hall-body').innerHTML = hallHTML();
+    modal.classList.remove('hidden');
+  }
+
+  // ===== 个股K线（Q1）：/api/history 60 日，SVG 蜡烛图 + 量柱 + MA =====
+  // 选中成员变化时，若 K 线展示的股票不在其池内则收起（简化：始终保留，便于对比）
+  // ===== A1 战术雷达：六指标 SVG 六边形面板 =====
+  const RADAR_AXES = [
+    { key: 'rsiScore', label: '狂暴值', hint: 'RSI 0-100：<30 超卖 / >75 超买' },
+    { key: 'macdScore', label: '能量符文', hint: 'MACD 金叉=满值，死叉=0' },
+    { key: 'adxScore', label: '战场风向', hint: 'ADX 0-100：>25 趋势强劲' },
+    { key: 'bollScore', label: '结界范围', hint: '布林位置 0下轨~1上轨' },
+    { key: 'atrScore', label: '风险烈度', hint: 'ATR% 越高波动越大' },
+    { key: 'volScore', label: '兵力集结', hint: '量比 >1.5 放量' }
+  ];
+  function radarScores(latest) {
+    if (!latest) return null;
+    const clamp01 = v => Math.max(0, Math.min(1, v));
+    // RSI：30→0, 50→0.5, 70→1（中性偏上为佳）
+    const rsi = latest.rsi;
+    const rsiScore = rsi == null ? 0.5 : clamp01((rsi - 30) / 40);
+    // MACD：金叉近=1，死叉近=0，无交叉按 hist 符号
+    const cross = latest.macdCross || {};
+    const macdScore = cross.gold != null && (cross.dead == null || cross.gold <= cross.dead)
+      ? clamp01(1 - (cross.gold || 0) / 10)
+      : cross.dead != null ? clamp01(1 - (cross.dead || 0) / 10) * 0.3
+      : (latest.macdHist || 0) > 0 ? 0.7 : 0.3;
+    const adxScore = clamp01((latest.adx || 0) / 50);
+    const bollScore = latest.bollPos == null ? 0.5 : clamp01(latest.bollPos);
+    const atrScore = latest.atrPct == null ? 0.5 : clamp01(latest.atrPct / 6);
+    const volScore = latest.volRatio == null ? 0.5 : clamp01((latest.volRatio - 0.5) / 2);
+    return { rsiScore, macdScore, adxScore, bollScore, atrScore, volScore };
+  }
+  function radarSVG(scores) {
+    if (!scores) return '<div class="muted">暂无指标数据</div>';
+    const cx = 90, cy = 90, R = 68;
+    const n = RADAR_AXES.length;
+    const pt = (i, r) => {
+      const ang = -Math.PI / 2 + i * 2 * Math.PI / n;
+      return [cx + Math.cos(ang) * R * r, cy + Math.sin(ang) * R * r];
+    };
+    const vals = RADAR_AXES.map(a => scores[a.key] || 0);
+    const grid = [0.25, 0.5, 0.75, 1].map(f =>
+      RADAR_AXES.map((_, i) => pt(i, f).join(',')).join(' ')).join(' ');
+    const shape = vals.map((v, i) => pt(i, Math.max(0.05, v)).join(',')).join(' ');
+    const labels = RADAR_AXES.map((a, i) => {
+      const [x, y] = pt(i, 1.22);
+      return `<text x="${x.toFixed(1)}" y="${y.toFixed(1)}" font-size="10" fill="#2b1a10" text-anchor="middle" font-weight="bold">${a.label}</text>`;
+    }).join('');
+    return `<svg viewBox="0 0 180 190" class="radar-svg" style="width:190px;height:200px">
+      ${[0.25, 0.5, 0.75, 1].map(f =>
+        `<polygon points="${RADAR_AXES.map((_, i) => pt(i, f).join(',')).join(' ')}" fill="none" stroke="#d8c9a3" stroke-width="0.7"/>`).join('')}
+      ${RADAR_AXES.map((_, i) => { const [x1, y1] = pt(i, 0), [x2, y2] = pt(i, 1); return `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#d8c9a3" stroke-width="0.7"/>`; }).join('')}
+      <polygon points="${shape}" fill="rgba(242,182,61,0.35)" stroke="#e5b63c" stroke-width="2" stroke-linejoin="round"/>
+      ${vals.map((v, i) => { const [x, y] = pt(i, Math.max(0.05, v)); return `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="3" fill="#c9503b"/>`; }).join('')}
+      ${labels}
+    </svg>`;
+  }
+  function radarHTML() {
+    const d = radarData;
+    if (!d) return '';
+    // 加载中：骨架屏
+    if (d.loading) {
+      return `<div class="radar-card">
+        <div class="radar-head"><h4>📡 战术雷达 <span class="muted">${esc(d.code || '')}</span></h4>
+          <span class="tag" style="background:#8a7a5f;color:#fff">分析中…</span></div>
+        <div class="appraise-loading">
+          <div class="spinner"></div>
+          <div class="appraise-loading-text">正在计算六指标雷达…<br>
+            <span class="muted" style="font-size:10px">与鉴宝报告共用一次请求，稍候即出</span></div>
+        </div>
+      </div>`;
+    }
+    if (d.error && !d.latest) {
+      return `<div class="radar-card">
+        <div class="radar-head"><h4>📡 战术雷达 <span class="muted">${esc(d.code || '')}</span></h4></div>
+        <div class="muted">${esc(d.error)}</div>
+        <div style="margin-top:8px"><button class="btn btn-mini" data-act="appraise-stock" data-code="${esc(d.code || radarCode)}">🔄 重试</button></div>
+      </div>`;
+    }
+    const scores = radarScores(d.latest);
+    const grade = d.grade || '—';
+    const gradeColor = { S: '#e5b63c', A: '#2fa86a', B: '#3b82f6', C: '#e67e22', D: '#c9503b' }[grade] || '#888';
+    const latest = d.latest || {};
+    const rows = [
+      ['狂暴值 RSI', latest.rsi != null ? latest.rsi.toFixed(1) : '—', latest.rsi < 30 ? '超卖' : latest.rsi > 75 ? '超买' : '中性'],
+      ['能量符文 MACD', latest.macdDIF != null ? 'DIF ' + latest.macdDIF.toFixed(2) : '—',
+        (latest.macdCross && latest.macdCross.gold != null) ? '金叉 ' + latest.macdCross.gold + '日前' :
+        (latest.macdCross && latest.macdCross.dead != null) ? '死叉 ' + latest.macdCross.dead + '日前' : '无交叉'],
+      ['战场风向 ADX', latest.adx != null ? latest.adx.toFixed(1) : '—', latest.adx > 25 ? '趋势强劲' : '震荡市'],
+      ['结界位置 BOLL', latest.bollPos != null ? (latest.bollPos * 100).toFixed(0) + '%' : '—',
+        latest.bollPos < 0.15 ? '跌破下轨' : latest.bollPos > 0.85 ? '突破上轨' : '轨内'],
+      ['风险烈度 ATR', latest.atrPct != null ? latest.atrPct.toFixed(2) + '%' : '—',
+        latest.atrPct > 6 ? '极端波动' : latest.atrPct > 3 ? '高波动' : '温和'],
+      ['兵力集结 量比', latest.volRatio != null ? latest.volRatio.toFixed(2) + '×' : '—',
+        latest.volRatio > 2 ? '巨量' : latest.volRatio > 1.3 ? '放量' : latest.volRatio < 0.7 ? '缩量' : '平量']
+    ];
+    return `<div class="radar-card">
+      <div class="radar-head"><h4>📡 战术雷达 <span class="muted">${esc(radarCode || '')}</span></h4>
+        <span class="tag" style="background:${gradeColor};color:#fff">评级 ${grade}</span></div>
+      <div class="radar-body">
+        <div class="radar-chart">${radarSVG(scores)}</div>
+        <div class="radar-metrics">${rows.map(r =>
+          `<div class="radar-row"><span class="radar-label">${r[0]}</span>
+           <b class="radar-val">${esc(r[1])}</b><span class="muted radar-note">${esc(r[2])}</span></div>`).join('')}
+        </div>
+      </div>
+      <div class="muted radar-src">${d.local ? '本地计算（js/indicators.js）' : '服务端计算（/api/indicators）'} · 缓存 10 分钟</div>
+    </div>`;
+  }
+  // ===== S1 军师卡槽 =====
+  function renderStrategist(state) {
+    const slot = document.getElementById('strategist-slot');
+    if (!slot) return;
+    const m = state.members.find(x => x.id === selectedMemberId);
+    if (!m) { slot.innerHTML = ''; return; }
+    const S = root.GameStrategies;
+    if (!S) { slot.innerHTML = '<div class="muted">策略模块未加载</div>'; return; }
+    const canEquip = state.phase === 'trade' && state.renown >= (strategistCard && strategistCard.strategyId ? S.STRATEGIES.find(s => s.id === strategistCard.strategyId).cost : 30);
+    const cards = S.STRATEGIES.map(s => {
+      const equipped = strategistCard && strategistCard.memberId === m.id && strategistCard.strategyId === s.id;
+      const result = strategistResults[m.id];
+      return `<button class="strategist-btn ${equipped ? 'active' : ''}" data-act="equip-strategist" data-id="${m.id}" data-strategy="${s.id}"
+        ${state.phase !== 'trade' || state.renown < s.cost ? 'disabled' : ''}
+        title="${esc(s.desc)} 花 ${s.cost} 声望">
+        <span class="strategist-name">${s.name}</span>
+        <span class="strategist-desc">${esc(s.desc)}</span>
+        <span class="strategist-cost">${s.cost}声望</span>
+        ${equipped && result ? `<span class="strategist-result ${result.beat ? 'win' : 'lose'}">${result.beat ? '🏆' : '🤖'} ${result.excess > 0 ? '+' : ''}${result.excess}%</span>` : ''}
+      </button>`;
+    }).join('');
+    slot.innerHTML = `<div class="strategist-card">
+      <div class="strategist-head"><h4>🧠 AI 军师 <span class="muted">${esc(m.name)} · 装备 1 张策略卡</span></h4>
+        ${strategistCard && strategistCard.memberId === m.id ? `<button class="btn btn-mini" data-act="unequip-strategist" data-id="${m.id}">卸下</button>` : ''}
+      </div>
+      <div class="strategist-list">${cards}</div>
+      ${strategistCard && strategistCard.memberId === m.id ? `<div class="muted strategist-note">军师将用该策略模拟此股历史走势，结算时对比「vs 军师」列</div>` : ''}
+    </div>`;
+  }
+
+  async function runStrategistBacktest(state, memberId, strategyId) {
+    const m = state.members.find(x => x.id === memberId);
+    if (!m) return;
+    const S = root.GameStrategies;
+    if (!S) return;
+    // 取该队员持仓最多的股票做回测标的（或默认第一只）
+    const posList = E.positionsOf(m);
+    const code = posList.length ? posList[0].code : (state.snapshot ? Object.keys(state.snapshot.stocks)[0] : null);
+    if (!code) { toast('暂无可回测的股票'); return; }
+    const klines = await M.fetchKlines(code, 120);
+    if (!klines.length) { toast('历史数据不足，无法回测'); return; }
+    // 成员净值曲线：用 state.history 的 afterPowerNav
+    const memberCurve = state.history.map(h => {
+      const r = h.rows.find(x => x.memberId === memberId);
+      return r ? r.afterPowerNav : null;
+    }).filter(v => v != null);
+    const cmp = S.compareWithStrategist(memberCurve.length ? memberCurve : [1], strategyId, klines);
+    if (!cmp.ok) { toast('回测失败：' + cmp.reason); return; }
+    strategistResults[memberId] = { strategyId, ...cmp };
+    renderStrategist(state);
+    toast(cmp.beat ? '🏆 跑赢军师！超额 ' + cmp.excess + '%' : '🤖 被军师超越，差距 ' + Math.abs(cmp.excess) + '%');
+  }
+
+  // ===== S2 公会侦察兵：免费多指数信号扫描 + 筛选 =====
+  const SCOUT_TTL = 30 * 60 * 1000; // 结果缓存 30 分钟
+  // 可选扫描范围：我的股票池 / 五大指数成分股（成分股名单由服务端 /api/constituents 按需提供，不预缓存）
+  const SCOUT_UNIVERSES = [
+    { id: 'pool', name: '我的股票池', desc: '基础36 + 沪深300 + 科创50 + 自选' },
+    { id: 'hs300', name: '沪深300', desc: '300 只' },
+    { id: 'zz500', name: '中证500', desc: '500 只' },
+    { id: 'kc100', name: '科创100', desc: '100 只' },
+    { id: 'kc50', name: '科创50', desc: '50 只' },
+    { id: 'sh50', name: '上证50', desc: '50 只' }
+  ];
+  let scoutIndex = 'pool';       // 当前选中的扫描范围
+  let scoutResultsByUniverse = {}; // 每个范围独立缓存 {at, items, total}
+  let scoutProgress = null;      // {done, total, found} 扫描进度（驱动过场浮层）
+  let scoutCancel = false;       // 取消标记
+  let scoutLoading = false;
+  let scoutResults = null;       // 兼容旧字段：当前范围的最近结果
+  // 筛选栏状态：信号条件（多选，AND）+ 评分门槛 + 评级 + 板块 + 排序
+  let scoutFilters = { gold: false, vol: false, brk: false, rsi: false, minScore: 4, grade: '', sector: '', sort: 'score' };
+
+  function scoutPoolFor(state) {
+    if (scoutIndex === 'pool') {
+      const base = buildStockPool(state);
+      // 基础范围包含科创50：点击侦察时才按需拉取成分股并合并（不预缓存）
+      return M.fetchConstituents('kc50').then(r => {
+        const seen = new Set(base.map(s => s.code));
+        const items = base.slice();
+        for (const s of (r.items || [])) {
+          if (s && s.code && !seen.has(s.code)) { seen.add(s.code); items.push(s); }
+        }
+        return { items, name: '我的股票池' };
+      }).catch(() => ({ items: base, name: '我的股票池' }));
+    }
+    return M.fetchConstituents(scoutIndex).then(r => ({
+      items: r.items || [], name: r.name || scoutIndex, error: r.error || ''
+    }));
+  }
+
+  function showScoutOverlay(label) {
+    const ov = document.getElementById('scout-overlay');
+    if (!ov) return;
+    ov.classList.remove('hidden');
+    const lb = document.getElementById('scout-overlay-label');
+    if (lb) lb.textContent = label;
+    updateScoutOverlay(0, 1, 0);
+  }
+  function updateScoutOverlay(done, total, found) {
+    const pct = total > 0 ? Math.min(100, Math.round(done / total * 100)) : 0;
+    const bar = document.getElementById('scout-overlay-bar');
+    if (bar) bar.style.width = pct + '%';
+    const st = document.getElementById('scout-overlay-stat');
+    if (st) st.textContent = '已分析 ' + done + ' / ' + total + ' 只 · 已发现 ' + found + ' 条矿脉';
+    const pc = document.getElementById('scout-overlay-pct');
+    if (pc) pc.textContent = pct + '%';
+  }
+  function hideScoutOverlay() {
+    const ov = document.getElementById('scout-overlay');
+    if (ov) ov.classList.add('hidden');
+  }
+
+  // 指标 → 信号与综合评分（金叉3 + 放量2 + 破轨2 + RSI适中1）
+  function scoutScore(l) {
+    const cross = (l && l.macdCross) || {};
+    const goldRecent = cross.gold != null && cross.gold <= 3;
+    const volSurge = l.volRatio != null && l.volRatio > 1.5;
+    const breakUpper = l.bollPos != null && l.bollPos > 0.85;
+    const score = (goldRecent ? 3 : 0) + (volSurge ? 2 : 0) + (breakUpper ? 2 : 0)
+      + (l.rsi != null && l.rsi > 50 && l.rsi < 75 ? 1 : 0);
+    return { goldRecent, volSurge, breakUpper, score };
+  }
+
+  async function runScout(state) {
+    if (scoutLoading) return;
+    scoutLoading = true;
+    scoutCancel = false;
+    scoutProgress = { done: 0, total: 0, found: 0 };
+    const uni = SCOUT_UNIVERSES.find(u => u.id === scoutIndex) || SCOUT_UNIVERSES[0];
+    showScoutOverlay('🔭 正在拉取「' + uni.name + '」成分股…');
+    renderScout();
+    try {
+      const { items, error } = await scoutPoolFor(state);
+      if (!items || !items.length) {
+        hideScoutOverlay();
+        toast(error ? ('成分股名单拉取失败：' + error + '（若服务端未更新，请重启 server.py）')
+          : ('「' + uni.name + '」成分股名单为空，换一个范围试试'));
+        return;
+      }
+      const codes = items.map(s => s.code);
+      scoutProgress.total = codes.length;
+      updateScoutOverlay(0, codes.length, 0);
+      const results = [];
+      const BATCH = 4; // 限速：并发 4，批间留间隔，避免触发行情源 WAF 限流
+      for (let i = 0; i < codes.length; i += BATCH) {
+        if (scoutCancel) { hideScoutOverlay(); toast('已取消侦察'); return; }
+        const batch = codes.slice(i, i + BATCH);
+        const settled = await Promise.all(batch.map(async code => {
+          try {
+            let d = await M.fetchIndicators(code, 60);
+            if (!d || !d.latest) d = await M.fetchIndicatorsLocal(code, 60);
+            return { code, data: d };
+          } catch (e) { return { code, data: null }; }
+        }));
+        results.push(...settled);
+        // 实时计分（边扫边出矿脉）
+        for (const { data } of settled) {
+          if (!data || !data.latest) continue;
+          if (scoutScore(data.latest).score >= 4) scoutProgress.found++;
+        }
+        scoutProgress.done = Math.min(codes.length, i + BATCH);
+        updateScoutOverlay(scoutProgress.done, scoutProgress.total, scoutProgress.found);
+        renderScout();
+        await new Promise(r => setTimeout(r, 120));
+      }
+      // 最终结果：保留全部有指标数据的股票，由筛选栏自由过滤
+      const all = [];
+      const snapStocks = (state.snapshot && state.snapshot.stocks) || {};
+      for (const { code, data } of results) {
+        if (!data || !data.latest) continue;
+        const l = data.latest;
+        const sig = scoutScore(l);
+        const s = E.stockByCode(code) || items.find(x => x.code === code);
+        const q = snapStocks[code];
+        all.push({
+          code, name: s ? s.name : code, sector: (s && s.sector) || '其他',
+          score: sig.score, goldRecent: sig.goldRecent, volSurge: sig.volSurge, breakUpper: sig.breakUpper,
+          rsi: l.rsi, adx: l.adx, volRatio: l.volRatio, bollPos: l.bollPos,
+          chgPct: q && q.chgPct != null ? q.chgPct : null,
+          grade: data.grade || '—'
+        });
+      }
+      all.sort((a, b) => b.score - a.score);
+      scoutResultsByUniverse[scoutIndex] = { at: Date.now(), items: all, total: codes.length };
+      scoutResults = scoutResultsByUniverse[scoutIndex];
+      hideScoutOverlay();
+      const hitsCount = all.filter(x => x.score >= 4).length;
+      toast('🔭 侦察完成！' + uni.name + ' 已分析 ' + codes.length + ' 只 · 发现 ' + hitsCount + ' 条矿脉（免费）');
+    } catch (e) {
+      hideScoutOverlay();
+      toast('侦察失败：' + (e.message || e));
+    } finally {
+      scoutLoading = false;
+      scoutProgress = null;
+      renderScout();
+      render(state);
+    }
+  }
+
+  // 按筛选栏条件过滤并排序（纯函数，便于验证）
+  function scoutFiltered(res) {
+    const f = scoutFilters;
+    const list = (res.items || []).filter(it => {
+      if (it.score < f.minScore) return false;
+      if (f.gold && !it.goldRecent) return false;
+      if (f.vol && !it.volSurge) return false;
+      if (f.brk && !it.breakUpper) return false;
+      if (f.rsi && !(it.rsi != null && it.rsi > 50 && it.rsi < 75)) return false;
+      if (f.grade && it.grade !== f.grade) return false;
+      if (f.sector && it.sector !== f.sector) return false;
+      return true;
+    });
+    const sorters = {
+      score: (a, b) => b.score - a.score,
+      chg: (a, b) => (b.chgPct == null ? -1e9 : b.chgPct) - (a.chgPct == null ? -1e9 : a.chgPct),
+      rsi: (a, b) => (b.rsi == null ? -1 : b.rsi) - (a.rsi == null ? -1 : a.rsi),
+      vol: (a, b) => (b.volRatio == null ? -1 : b.volRatio) - (a.volRatio == null ? -1 : a.volRatio)
+    };
+    list.sort(sorters[f.sort] || sorters.score);
+    return list;
+  }
+
+  function renderScout() {
+    const slot = document.getElementById('scout-slot');
+    if (!slot) return;
+    const canScan = !scoutLoading;
+    const uni = SCOUT_UNIVERSES.find(u => u.id === scoutIndex) || SCOUT_UNIVERSES[0];
+    const res = scoutResultsByUniverse[scoutIndex];
+    const cached = res && (Date.now() - res.at < SCOUT_TTL);
+    let inner = '';
+    if (scoutLoading) {
+      const p = scoutProgress || { done: 0, total: 0, found: 0 };
+      const pct = p.total ? Math.round(p.done / p.total * 100) : 0;
+      inner = `<div class="scout-progress-inline">
+        <div class="muted" style="font-size:11px;margin-bottom:4px">🔭 正在扫描「${esc(uni.name)}」· 已分析 ${p.done}/${p.total} · 发现 ${p.found} 条矿脉</div>
+        <div class="bar"><span style="width:${pct}%"></span></div>
+      </div>`;
+    } else if (res && res.items.length) {
+      const f = scoutFilters;
+      const filtered = scoutFiltered(res);
+      const sectors = [...new Set(res.items.map(it => it.sector).filter(Boolean))].sort();
+      const sigChips = [['gold', '⚡ 金叉'], ['vol', '📈 放量'], ['brk', '🎯 破轨'], ['rsi', '🔥 RSI50-75']]
+        .map(([k, label]) => `<button class="scout-chip ${f[k] ? 'active' : ''}" data-act="scout-filter" data-key="${k}">${label}</button>`).join('');
+      const scoreOpts = [[4, '≥4分 矿脉'], [2, '≥2分 关注'], [0, '不设门槛']]
+        .map(([v, l]) => `<option value="${v}" ${f.minScore === v ? 'selected' : ''}>${l}</option>`).join('');
+      const gradeOpts = ['<option value="">评级不限</option>'].concat(['S', 'A', 'B', 'C', 'D']
+        .map(g => `<option value="${g}" ${f.grade === g ? 'selected' : ''}>${g} 级</option>`)).join('');
+      const sectorOpts = ['<option value="">板块不限</option>'].concat(sectors
+        .map(s => `<option value="${esc(s)}" ${f.sector === s ? 'selected' : ''}>${esc(s)}</option>`)).join('');
+      const sortOpts = [['score', '按综合评分'], ['chg', '按涨幅'], ['rsi', '按 RSI'], ['vol', '按量比']]
+        .map(([v, l]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${l}</option>`).join('');
+      const rows = filtered.slice(0, 60).map(it => `
+        <div class="scout-item" data-act="scout-jump" data-code="${it.code}">
+          <div class="scout-info"><b>${esc(it.name)}</b> <span class="code">${it.code}</span>
+            <span class="tag purple">${esc(it.sector)}</span>
+            ${it.goldRecent ? '<span class="tag gold">金叉</span>' : ''}
+            ${it.volSurge ? '<span class="tag good">放量</span>' : ''}
+            ${it.breakUpper ? '<span class="tag good">破轨</span>' : ''}
+          </div>
+          <div class="scout-meta muted">${it.score}分 · RSI ${it.rsi != null ? it.rsi.toFixed(0) : '—'} · 量比 ${it.volRatio != null ? it.volRatio.toFixed(1) : '—'}× · 评级 ${it.grade}${it.chgPct != null ? ' · <b class="' + (it.chgPct >= 0 ? 'pnl-up' : 'pnl-down') + '">' + chgPct(it.chgPct) + '</b>' : ''}</div>
+        </div>`).join('');
+      inner = `<div class="scout-filters">
+          <div class="scout-filter-row"><span class="scout-filter-label">信号</span>${sigChips}</div>
+          <div class="scout-filter-row">
+            <select data-act="scout-opt" data-key="minScore" id="scout-min-score">${scoreOpts}</select>
+            <select data-act="scout-opt" data-key="grade" id="scout-grade">${gradeOpts}</select>
+            <select data-act="scout-opt" data-key="sector" id="scout-sector">${sectorOpts}</select>
+            <select data-act="scout-opt" data-key="sort" id="scout-sort">${sortOpts}</select>
+          </div>
+        </div>
+        <div class="muted" style="font-size:10px;margin-bottom:4px">匹配 ${filtered.length} 只 / 已分析 ${res.total} 只${filtered.length > 60 ? ' · 仅显示前 60 只' : ''}</div>
+        ${rows ? `<div class="scout-list">${rows}</div>` : '<div class="muted" style="padding:8px 0">当前筛选条件下没有匹配的股票，放宽条件试试。</div>'}`;
+    } else if (res) {
+      inner = `<div class="muted" style="padding:8px 0">「${esc(uni.name)}」今日暂无矿脉（已分析 ${res.total} 只），换个范围试试。</div>`;
+    } else {
+      inner = `<div class="muted" style="padding:8px 0">选择扫描范围后点击「开始侦察」，免费扫描金叉 / 放量 / 破轨等信号（按需拉取，不预缓存）。</div>`;
+    }
+    const uniChips = SCOUT_UNIVERSES.map(u =>
+      `<button class="scout-chip ${u.id === scoutIndex ? 'active' : ''}" data-act="scout-index" data-id="${u.id}"
+        title="${esc(u.desc)}" ${scoutLoading ? 'disabled' : ''}>${esc(u.name)}</button>`).join('');
+    slot.innerHTML = `<div class="scout-card">
+      <div class="scout-head"><h4>🔭 公会侦察兵 <span class="muted">免费信号扫描</span></h4>
+        <button class="btn btn-small" data-act="run-scout" ${canScan ? '' : 'disabled'}>
+          ${scoutLoading ? '扫描中…' : '🔭 开始侦察'}</button>
+      </div>
+      <div class="scout-chips">${uniChips}</div>
+      ${cached ? '<div class="muted" style="font-size:10px;margin-bottom:4px">上次扫描：' + new Date(res.at).toLocaleTimeString() + ' · 范围「' + esc(uni.name) + '」' + res.total + ' 只</div>' : ''}
+      ${inner}
+    </div>`;
+  }
+
+  // 点击矿脉：确保该股票可买入（指数成分股不在股票池时自动登记为自选并补拉行情）
+  async function pickScoutStock(state, code) {
+    let info = null;
+    for (const k of Object.keys(scoutResultsByUniverse)) {
+      const r = scoutResultsByUniverse[k];
+      const hit = r && r.items && r.items.find(x => x.code === code);
+      if (hit) { info = hit; break; }
+    }
+    if (state.members.length && !selectedMemberId) selectedMemberId = state.members[0].id;
+    if (!E.stockByCode(code)) {
+      const r = E.addCustomStock(state, {
+        code,
+        name: info && info.name ? info.name : code,
+        market: code.startsWith('6') ? 'SH' : 'SZ',
+        board: code.startsWith('68') ? 'star' : (code.startsWith('30') ? 'gem' : 'main'),
+        sector: info && info.sector && info.sector !== '其他' ? info.sector : '',
+        tag: '侦察'
+      });
+      if (!r.ok) { toast(r.msg); return; }
+    }
+    try {
+      if (state.snapshot && state.mode !== 'demo' && !state.snapshot.stocks[code]) {
+        const qs = await M.fetchQuotes([code]);
+        if (qs && qs[code]) state.snapshot.stocks[code] = qs[code];
+      }
+    } catch (e) { /* 无行情时稍后随轮询补齐 */ }
+    E.saveRun(state);
+    buyCodeSelected = code;
+    render(state);
+    const sel = document.getElementById('buy-code');
+    if (sel) sel.value = code;
+    loadKline(code);
+    loadAppraise(code); loadRadar(code);
+    toast('已定位 ' + (info ? info.name : code) + '，可直接买入');
+  }
+
+  // ===== S5 赛季名人堂 =====
+  function hallHTML() {
+    // 名人堂数据：当前存档 + meta 历史（本地渲染，无后端）
+    const meta = E.loadMeta();
+    const state = ctx.getState();
+    const entries = [];
+    // 当前周目
+    if (state && state.members.length) {
+      const a = E.portfolioAnalytics(state);
+      entries.push({
+        name: '当前挑战', chapter: state.chapter, phase: state.phase,
+        totalValue: a.totalValue, totalPower: a.totalPower, winRate: a.winRate,
+        settledCount: state.settledCount, achievements: state.runAchievements.length,
+        date: state.snapshot ? state.snapshot.tradeDate : '—', current: true
+      });
+    }
+    // 历史战绩碑（meta 统计）
+    entries.push({
+      name: '历史最佳', chapter: meta.bestChapter || 0, phase: meta.wins > 0 ? 'victory' : '—',
+      totalValue: 0, totalPower: 0, winRate: 0, settledCount: 0,
+      achievements: (meta.achievements || []).length,
+      date: '累计 ' + (meta.runs || 0) + ' 局 · 胜 ' + (meta.wins || 0) + ' 次', current: false
+    });
+    return `<div class="hall-card">
+      <div class="hall-head"><h4>📜 赛季名人堂</h4>
+        <button class="btn btn-mini" data-act="export-hall">📸 导出战绩卡</button>
+      </div>
+      <div class="hall-list">${entries.map(e => `
+        <div class="hall-item ${e.current ? 'current' : ''}">
+          <div class="hall-rank">${e.current ? '🏆' : '📜'}</div>
+          <div class="hall-info">
+            <b>${esc(e.name)}</b> <span class="muted">第${e.chapter}周目</span>
+            <div class="muted">${esc(e.date)} · 成就 ${e.achievements} 项</div>
+          </div>
+          <div class="hall-stats">
+            ${e.totalValue ? `<span>资产 ${money(e.totalValue)}</span>` : ''}
+            ${e.winRate ? `<span>胜率 ${e.winRate}%</span>` : ''}
+          </div>
+        </div>`).join('')}
+      </div>
+      <div class="muted hall-note">战绩卡包含：章节/天数/总输出/存活队员/称号墙，导出为 PNG 分享</div>
+    </div>`;
+  }
+
+  async function exportHallCard(state) {
+    const meta = E.loadMeta();
+    const a = E.portfolioAnalytics(state);
+    const canvas = document.createElement('canvas');
+    canvas.width = 800; canvas.height = 400;
+    const ctx2 = canvas.getContext('2d');
+    const g = ctx2.createLinearGradient(0, 0, 0, 400);
+    g.addColorStop(0, '#141a2e'); g.addColorStop(1, '#0b0f1c');
+    ctx2.fillStyle = g; ctx2.fillRect(0, 0, 800, 400);
+    ctx2.fillStyle = '#f2b63d';
+    ctx2.font = 'bold 36px "Microsoft YaHei", sans-serif';
+    ctx2.fillText('📜 赛季名人堂', 40, 60);
+    ctx2.fillStyle = '#f5ead0';
+    ctx2.font = '20px "Microsoft YaHei", sans-serif';
+    ctx2.fillText('打倒A股大魔王 · 回本之家', 40, 95);
+    ctx2.font = '16px "Microsoft YaHei", sans-serif';
+    ctx2.fillStyle = '#9a8f78';
+    ctx2.fillText('第 ' + state.chapter + ' 周目 · 已结算 ' + state.settledCount + ' 交易日', 40, 130);
+    ctx2.fillText('花名册总资产：' + money(a.totalValue) + ' · 折算战力 ' + money(a.totalPower), 40, 160);
+    ctx2.fillText('累计输出：' + (meta.totalDamage || 0).toFixed(1) + ' 万 · 胜场：' + (meta.wins || 0) + ' 次', 40, 190);
+    // 队员列表
+    const members = state.members.filter(m => m.status === 'active').slice(0, 6);
+    members.forEach((m, i) => {
+      const y = 230 + i * 28;
+      ctx2.fillStyle = '#f5ead0';
+      ctx2.font = '14px "Microsoft YaHei", sans-serif';
+      ctx2.fillText((i + 1) + '. ' + m.name + ' Lv.' + (m.level || 1) + ' · ' + E.titleOf(m).icon + ' ' + E.titleOf(m).name, 40, y);
+    });
+    ctx2.fillStyle = 'rgba(245,234,208,0.5)';
+    ctx2.font = '12px "Microsoft YaHei", sans-serif';
+    ctx2.textAlign = 'right';
+    ctx2.fillText('github.com/Astock-Homecoming/battlestock', 760, 380);
+    ctx2.textAlign = 'left';
+    const blob = await new Promise(res => canvas.toBlob(res, 'image/png'));
+    const a2 = document.createElement('a');
+    a2.href = URL.createObjectURL(blob);
+    a2.download = 'battlestock-hall-' + (state.snapshot ? state.snapshot.tradeDate : 'run') + '.png';
+    document.body.appendChild(a2); a2.click(); a2.remove();
+    setTimeout(() => URL.revokeObjectURL(a2.href), 4000);
+    toast('名人堂战绩卡已导出');
+  }
+
+  // ===== B1 板块魔王团本 UI =====
+  function renderSectorBoss(state) {
+    const slot = document.getElementById('sector-boss-slot');
+    if (!slot) return;
+    if (!state.sectorBossOfWeek) { slot.innerHTML = ''; return; }
+    const sb = D.SECTOR_BOSSES.find(x => x.id === state.sectorBossOfWeek);
+    if (!sb) { slot.innerHTML = ''; return; }
+    const bs = state.sectorBosses[sb.id];
+    const hpRatio = bs ? Math.max(0, bs.hp / bs.maxHp) : 0;
+    const relics = state.relics || [];
+    const beatenCount = relics.length;
+    const allBeaten = beatenCount >= D.SECTOR_BOSSES.length;
+    const sectorCodes = D.STOCKS.filter(s => s.sector === sb.sectorKey).map(s => s.code);
+    const sectorChgs = sectorCodes.map(c => state.snapshot && state.snapshot.stocks[c]).filter(Boolean).map(q => q.chgPct || 0);
+    const sectorChg = sectorChgs.length ? sectorChgs.reduce((a, b) => a + b, 0) / sectorChgs.length : null;
+    slot.innerHTML = `<div class="sector-boss-card">
+      <div class="sector-head">
+        <h4>🏰 板块魔王团本 ${allBeaten ? '<span class="tag gold">👑 万剑归宗已解锁</span>' : ''}</h4>
+        <span class="muted" style="font-size:11px">圣物 ${beatenCount}/${D.SECTOR_BOSSES.length} · 集齐解锁隐藏周目</span>
+      </div>
+      <div class="sector-boss-main">
+        <div class="boss-portrait" data-boss="${sb.id}" style="width:72px;flex:none">${portrait('boss', sb.id, bossSVG(sb.id), 0, bossPhase(bs))}</div>
+        <div class="sector-boss-info">
+          <b>${esc(sb.name)}</b> <span class="tag purple">${esc(sb.sector)} 板块</span>
+          <div class="muted" style="font-size:11px">${esc(sb.quote)}</div>
+          <div class="muted" style="font-size:10px">⚔️ 机制：${esc(sb.mechanicDesc)}</div>
+        </div>
+        <div class="sector-boss-hp">
+          ${bs ? `<div class="hp-label"><span>护盾（万血量）</span><span>${bs.hp.toFixed(1)} / ${bs.maxHp.toFixed(1)} 万</span></div>
+          ${hpBar(hpRatio)}
+          ${sectorChg != null ? `<div class="muted" style="font-size:11px;margin-top:4px">${esc(sb.sectorKey)} 板块今日 <b class="${sectorChg >= 0 ? 'pnl-up' : 'pnl-down'}">${chgPct(sectorChg)}</b>（${sectorChgs.length} 只成分股平均）</div>` : ''}`
+          : '<div class="muted">本周板块魔王已被击败</div>'}
+        </div>
+      </div>
+      ${relics.length ? `<div class="relic-list">✨ 圣物：${relics.map(rid => {
+        const r = D.SECTOR_BOSSES.find(x => x.id === rid);
+        return r ? `<span class="tag gold" title="${esc(r.sector)} 板块输出+5%">${esc(r.title)}</span>` : '';
+      }).join('')}</div>` : ''}
+    </div>`;
+  }
+
+  // ===== B3 时光回放模式 UI =====
+  async function openReplay(state) {
+    const code = document.getElementById('buy-code');
+    const target = code && code.value ? code.value : '600519';
+    const klines = await M.fetchKlines(target, 60);
+    if (!klines || klines.length < 30) { toast('历史数据不足，无法开启时光本'); return; }
+    // 选最近的 20 个交易日作为时光本周目
+    const startIdx = Math.max(0, klines.length - 20);
+    replayData = {
+      code: target,
+      klines: klines.slice(startIdx),
+      idx: 0,
+      cash: 1000000,
+      lots: [],
+      history: [],
+      active: true,
+      allIdx: 0
+    };
+    renderReplay(state);
+    toast('⏳ 时光本开启：' + target + ' 近 20 个交易日（存档隔离，不影响主进度）');
+  }
+  function renderReplay(state) {
+    const modal = document.getElementById('replay-modal');
+    if (!modal) return;
+    const rp = replayData;
+    if (!rp) { modal.classList.add('hidden'); return; }
+    const body = document.getElementById('replay-body');
+    const day = rp.klines[rp.idx];
+    const next = rp.klines[rp.idx + 1];
+    const navNow = rp.cash + rp.lots.reduce((s, l) => s + l.qty * day.close, 0);
+    const navStr = (navNow / 1000000).toFixed(4);
+    const totalRet = rp.history.length ? ((rp.history[rp.history.length - 1].nav / 1 - 1) * 100).toFixed(2) : '0.00';
+    const maxDD = (() => {
+      if (!rp.history.length) return 0;
+      let peak = 1, dd = 0;
+      for (const h of rp.history) { peak = Math.max(peak, h.nav); dd = Math.max(dd, (peak - h.nav) / peak); }
+      return (dd * 100).toFixed(2);
+    })();
+    body.innerHTML = `
+      <div class="replay-head">
+        <b>⏳ ${esc(rp.code)} 时光本</b> <span class="muted">第 ${rp.idx + 1} / ${rp.klines.length} 日 · ${esc(day.date)}</span>
+      </div>
+      <div class="account-grid">
+        <div class="stat-box"><small>现金</small><b>${money(rp.cash)}</b></div>
+        <div class="stat-box"><small>持仓市值</small><b>${money(navNow - rp.cash)}</b></div>
+        <div class="stat-box"><small>净值</small><b>${navStr}</b></div>
+        <div class="stat-box"><small>累计收益</small><b class="${parseFloat(totalRet) >= 0 ? 'pnl-up' : 'pnl-down'}">${totalRet}%</b></div>
+        <div class="stat-box"><small>最大回撤</small><b>-${maxDD}%</b></div>
+        <div class="stat-box"><small>交易次数</small><b>${rp.trades.length}</b></div>
+      </div>
+      ${rp.lots.length ? `<div class="replay-positions">
+        <h4>📦 持仓</h4>
+        ${rp.lots.map(l => `<div class="replay-pos"><span class="code">${l.code}</span> ${l.qty}股 @${l.cost.toFixed(2)}
+          <button class="btn btn-mini" data-act="replay-sell" data-code="${l.code}" data-qty="${l.qty}"
+            data-price="${day.close}">全卖 @${day.close.toFixed(2)}</button></div>`).join('')}
+      </div>` : ''}
+      <div class="replay-actions">
+        <button class="btn btn-primary" data-act="replay-buy" ${rp.cash < day.close * 100 ? 'disabled' : ''}>
+          买入 100 股 @${day.close.toFixed(2)}（${money(day.close * 100)}）</button>
+        <button class="btn" data-act="replay-next" ${!next ? 'disabled' : ''}>⏭️ 推进到下一日 →</button>
+        <button class="btn btn-danger" data-act="replay-close">✕ 关闭时光本</button>
+      </div>
+      ${rp.history.length ? `<div class="replay-history">
+        <h4>📜 已结算记录</h4>
+        <div class="table-wrap" style="max-height:180px"><table>
+          <thead><tr><th>日期</th><th>收盘价</th><th>涨跌幅</th><th>净值</th></tr></thead>
+          <tbody>${rp.history.map(h => `<tr>
+            <td>${esc(h.date)}</td><td>${h.close.toFixed(2)}</td>
+            <td class="${h.chg >= 0 ? 'pnl-up' : 'pnl-down'}">${chgPct(h.chg)}</td>
+            <td>${h.nav.toFixed(4)}</td></tr>`).join('')}</tbody>
+        </table></div>
+      </div>` : ''}`;
+    modal.classList.remove('hidden');
+  }
+  function replayNext() {
+    const rp = replayData;
+    if (!rp) return;
+    const day = rp.klines[rp.idx];
+    const navNow = rp.cash + rp.lots.reduce((s, l) => s + l.qty * day.close, 0);
+    rp.history.push({ date: day.date, close: day.close, chg: day.chgPct || 0, nav: round4(navNow / 1000000) });
+    if (rp.idx < rp.klines.length - 1) {
+      rp.idx++;
+      renderReplay(ctx.getState());
+    } else {
+      // 周目结束
+      const finalNav = rp.history.length ? rp.history[rp.history.length - 1].nav : 1;
+      toast('⏳ 时光本结束！最终净值 ' + finalNav.toFixed(4) + '（' + ((finalNav - 1) * 100).toFixed(2) + '%）');
+      renderReplay(ctx.getState());
+    }
+  }
+
+  function renderRadar() {
+    const slot = document.getElementById('radar-slot');
+    if (!slot) return;
+    if (!radarCode) {
+      slot.innerHTML = '<div class="analysis-empty">📡 点击股票池中的 <b>🔍</b> 按钮，生成该股的战术雷达与鉴宝报告</div>';
+      return;
+    }
+    slot.innerHTML = radarHTML();
+  }
+  async function loadRadar(code) {
+    if (!code) return;
+    if (radarCode !== code) { radarCode = code; radarData = null; }
+    const seq = ++radarSeq;
+    radarData = { code, latest: null, loading: true };
+    renderRadar();
+    try {
+      let d = await M.fetchIndicators(code, 120);
+      if (!d || !d.latest) d = await M.fetchIndicatorsLocal(code, 120);
+      if (seq !== radarSeq) return;
+      radarData = (d && d.latest) ? { ...d, code } : { code, error: (d && d.error) || '上游行情源暂时不可用（可能被限流），请稍后重试', latest: null };
+    } catch (e) {
+      if (seq !== radarSeq) return;
+      radarData = { code, error: e.message || '指标加载失败', latest: null };
+    }
+    renderRadar();
+  }
+
+  // ===== A2 鉴宝报告：选股体检卡 =====
+  function appraiseHTML(code) {
+    const d = appraiseData;
+    const s = E.stockByCode(code);
+    const name = s ? s.name : code;
+    if (!d || d.code !== code) return '';
+    // 加载中：骨架屏（服务端拉 120 根 K 线计算六指标，通常 1~3 秒）
+    if (d.loading) {
+      return `<div class="appraise-card">
+        <div class="appraise-head"><h4>🔍 ${esc(name)} <span class="code">${esc(code)}</span> 鉴宝报告</h4>
+          <span class="tag" style="background:#8a7a5f;color:#fff">分析中…</span></div>
+        <div class="appraise-loading">
+          <div class="spinner"></div>
+          <div class="appraise-loading-text">正在拉取 120 日K线并计算六指标<br>
+            <span class="muted" style="font-size:10px">RSI · MACD · ADX · 布林 · ATR · 量比（首次查询约 2~5 秒，结果缓存 10 分钟）</span></div>
+        </div>
+        <div class="appraise-skeleton">
+          ${'<div class="skel-row"></div>'.repeat(5)}
+        </div>
+      </div>`;
+    }
+    const rep = d.report;
+    if (!rep) {
+      const err = d.error ? esc(d.error) : '';
+      return `<div class="appraise-card"><h4>🔍 ${esc(name)} 鉴宝报告</h4>
+        <div class="muted">${err || '指标数据不足，暂无法评级'}</div>
+        <div style="margin-top:8px"><button class="btn btn-mini" data-act="appraise-stock" data-code="${esc(code)}">🔄 重试</button></div>
+      </div>`;
+    }
+    const gradeColor = { S: '#e5b63c', A: '#2fa86a', B: '#3b82f6', C: '#e67e22', D: '#c9503b' }[rep.grade] || '#888';
+    const items = [
+      ['趋势', rep.trend.icon + ' ' + rep.trend.text, rep.trend.detail],
+      ['动量', rep.momentum.icon + ' ' + rep.momentum.text, rep.momentum.detail],
+      ['位置', rep.position.icon + ' ' + rep.position.text, rep.position.detail],
+      ['烈度', rep.intensity.icon + ' ' + rep.intensity.text, rep.intensity.detail + ' · 建议仓位 ' + rep.intensity.suggest],
+      ['兵力', rep.force.icon + ' ' + rep.force.text, rep.force.detail]
+    ];
+    return `<div class="appraise-card">
+      <div class="appraise-head"><h4>🔍 ${esc(name)} <span class="code">${esc(code)}</span> 鉴宝报告</h4>
+        <span class="tag" style="background:${gradeColor};color:#fff;font-size:14px">${rep.grade} 级</span></div>
+      <div class="appraise-grid">${items.map(it =>
+        `<div class="appraise-item"><div class="appraise-label">${it[0]}</div>
+         <div class="appraise-val">${it[1]}</div><div class="muted appraise-note">${it[2]}</div></div>`).join('')}
+      </div>
+      <div class="appraise-verdict">综合评级 <b style="color:${gradeColor}">${rep.grade}</b> · ${esc(rep.advice)}</div>
+    </div>`;
+  }
+  async function loadAppraise(code) {
+    if (!code) return;
+    if (appraiseData && appraiseData.code === code && appraiseData.report) { renderAppraise(); return; }
+    appraiseData = { code, loading: true };
+    renderAppraise();
+    try {
+      let d = await M.fetchIndicators(code, 120);
+      const upErr = d && d.error ? d.error : '';
+      if (!d || !d.latest) d = await M.fetchIndicatorsLocal(code, 120);
+      if (!d || !d.latest) {
+        appraiseData = { code, report: null, error: upErr || '上游行情源暂时不可用（可能被限流），请稍后重试' };
+        renderAppraise();
+        return;
+      }
+      const report = buildAppraiseReport(d);
+      appraiseData = { code, report, data: d };
+    } catch (e) {
+      appraiseData = { code, report: null, error: e.message };
+    }
+    renderAppraise();
+  }
+  function buildAppraiseReport(d) {
+    const latest = d.latest || {};
+    const sum = d.summary || {};
+    const grade = d.grade || 'C';
+    const cross = latest.macdCross || {};
+    const goldDays = cross.gold != null ? cross.gold : null;
+    const deadDays = cross.dead != null ? cross.dead : null;
+    // 五维评级
+    const trend = sum.trend === 'bull'
+      ? { icon: '🟢', text: '多头排列', detail: 'ADX ' + (latest.adx || '—') + ' · MA5>MA20' + (goldDays != null ? ' · 金叉 ' + goldDays + '日' : '') }
+      : sum.trend === 'bear'
+      ? { icon: '🔴', text: '空头排列', detail: 'ADX ' + (latest.adx || '—') + ' · MA5<MA20' + (deadDays != null ? ' · 死叉 ' + deadDays + '日' : '') }
+      : { icon: '🟡', text: '震荡整理', detail: 'ADX ' + (latest.adx || '—') + ' · 均线纠缠' };
+    const rsi = latest.rsi;
+    const momentum = rsi == null ? { icon: '⚪', text: '数据不足', detail: '' }
+      : rsi < 30 ? { icon: '💎', text: '超卖低吸', detail: 'RSI ' + rsi.toFixed(1) + ' · 可能反弹' }
+      : rsi > 75 ? { icon: '🔥', text: '超买危险', detail: 'RSI ' + rsi.toFixed(1) + ' · 追高风险' }
+      : rsi > 60 ? { icon: '🟠', text: '动量偏强', detail: 'RSI ' + rsi.toFixed(1) } : { icon: '🟡', text: '动量中性', detail: 'RSI ' + rsi.toFixed(1) };
+    const bp = latest.bollPos;
+    const position = bp == null ? { icon: '⚪', text: '—', detail: '' }
+      : bp < 0.15 ? { icon: '🔵', text: '跌破下轨', detail: '距下轨 ' + ((bp) * 100).toFixed(0) + '% · 超跌区' }
+      : bp > 0.85 ? { icon: '🟣', text: '突破上轨', detail: '距上轨 ' + ((1 - bp) * 100).toFixed(0) + '% · 强势区' }
+      : { icon: '🔵', text: '结界中部', detail: '布林位置 ' + (bp * 100).toFixed(0) + '%' };
+    const ap = latest.atrPct;
+    const intensity = ap == null ? { icon: '⚪', text: '—', detail: '', suggest: '—' }
+      : ap > 6 ? { icon: '🩸', text: '极端波动', detail: 'ATR ' + ap.toFixed(1) + '% · 高危', suggest: '≤20%' }
+      : ap > 3 ? { icon: '🟠', text: '高波动', detail: 'ATR ' + ap.toFixed(1) + '% · 中危', suggest: '≤40%' }
+      : ap > 1.5 ? { icon: '🟡', text: '温和波动', detail: 'ATR ' + ap.toFixed(1) + '% · 可控', suggest: '≤60%' }
+      : { icon: '🟢', text: '低波动', detail: 'ATR ' + ap.toFixed(1) + '% · 稳健', suggest: '≤80%' };
+    const vr = latest.volRatio;
+    const force = vr == null ? { icon: '⚪', text: '—', detail: '' }
+      : vr > 2 ? { icon: '🔥', text: '巨量突破', detail: '量比 ' + vr.toFixed(1) + '× · 资金涌入' }
+      : vr > 1.3 ? { icon: '🔥', text: '放量', detail: '量比 ' + vr.toFixed(1) + '× · 关注' }
+      : vr < 0.7 ? { icon: '🧊', text: '缩量', detail: '量比 ' + vr.toFixed(1) + '× · 观望' }
+      : { icon: '⚪', text: '平量', detail: '量比 ' + vr.toFixed(1) + '×' };
+    const advice = {
+      S: '强烈推荐：趋势+动量+放量共振，可重仓出击',
+      A: '推荐关注：单项指标强势，可轻仓试探',
+      B: '观望为主：信号不明，等待方向选择',
+      C: '谨慎回避：超买或高波动，控制仓位',
+      D: '建议回避：空头+缩量，等待企稳'
+    }[grade] || '';
+    return { grade, trend, momentum, position, intensity, force, advice,
+      rsi: rsi, adx: latest.adx, atrPct: ap, volRatio: vr, bollPos: bp };
+  }
+  function renderAppraise() {
+    const slot = document.getElementById('appraise-slot');
+    if (!slot) return;
+    if (!appraiseCode) {
+      slot.innerHTML = '';
+      return;
+    }
+    slot.innerHTML = appraiseHTML(appraiseCode || '');
+  }
+  let appraiseCode = null;
+  let strategistCard = null;   // S1：当前选中的策略卡 {memberId, strategyId, cost}
+  let strategistResults = {};  // memberId → {strategyId, stats, curve}
+  // v2.1 统一股票池构建：基础池(36,含板块/职业定义) + 沪深300(universe) + 自选股，按代码去重
+  function buildStockPool(state) {
+    const seen = new Set();
+    const out = [];
+    const push = s => { if (s && s.code && !seen.has(s.code)) { seen.add(s.code); out.push(s); } };
+    D.STOCKS.forEach(push);                                   // 基础池优先（保留 sector/board 完整定义）
+    Object.values(state.universe || {}).forEach(push);        // 沪深300
+    Object.values(state.extraStocks || {}).forEach(push);     // 自选股
+    return out;
+  }
+
+  let hallData = null;         // S5：名人堂数据
+  let replayData = null;       // B3：时光本状态 {klines, idx, cash, lots, history}
+  let settingsMuted = false;   // A5 音效静音开关（存 localStorage）
+
+  // A5：播放音效（带静音检查）
+  function sfx(name) {
+    if (settingsMuted) return;
+    if (root.GameSFX) root.GameSFX.play(name);
+  }
+  function loadMuted() {
+    try { settingsMuted = localStorage.getItem('battlestock_muted') === '1'; } catch (e) {}
+    if (root.GameSFX) root.GameSFX.setMuted(settingsMuted);
+    const btn = document.getElementById('btn-mute');
+    if (btn) btn.textContent = settingsMuted ? '🔇 音效' : '🔊 音效';
+  }
+  function toggleMuted() {
+    settingsMuted = !settingsMuted;
+    try { localStorage.setItem('battlestock_muted', settingsMuted ? '1' : '0'); } catch (e) {}
+    if (root.GameSFX) root.GameSFX.setMuted(settingsMuted);
+    toast(settingsMuted ? '🔇 音效已静音' : '🔊 音效已开启');
+    render(ctx.getState());
+  }
+  function toggleLang() {
+    const I = root.GameI18n;
+    if (!I) return;
+    const next = I.getLang() === 'zh' ? 'en' : 'zh';
+    I.setLang(next);
+    const btn = document.getElementById('btn-lang');
+    if (btn) btn.textContent = next === 'en' ? '🌐 中文' : '🌐 EN';
+    toast(next === 'en' ? 'Language: English' : '语言：中文');
+    render(ctx.getState());
+    I.applyStatic(document);
+  }
+
+  function klineHTML(state, m) {
+    const code = klineCode;
+    if (!code) return '';
+    const s = E.stockByCode(code);
+    const name = s ? s.name : code;
+    const d = klineData;
+    let inner;
+    if (!d || d.code !== code || d.loading) {
+      inner = `<div class="appraise-loading" style="padding:16px 0">
+        <div class="spinner"></div>
+        <div class="appraise-loading-text">正在加载 ${esc(name)} ${esc(code)} 的 60 日K线…<br>
+          <span class="muted" style="font-size:10px">首次查询约 1~3 秒，结果缓存 10 分钟</span></div>
+      </div>`;
+    } else if (d.error) {
+      inner = `<div class="news-error" style="padding:10px 0">${esc(d.error)}</div>
+        <div style="margin-top:6px"><button class="btn btn-mini" data-act="show-kline" data-code="${esc(code)}">🔄 重试</button></div>`;
+    } else if (!d.klines || !d.klines.length) {
+      inner = '<div class="muted" style="padding:14px 0">演示模式无历史数据 —— 切换实时行情后可查看真实K线。</div>';
+    } else {
+      const K = root.GameKline;
+      inner = K ? K.renderSVG(d.klines, { height: 230 }) : '<div class="muted">K线组件未加载</div>';
+    }
+    return `<div class="kline-box">
+      <div class="subhead" style="margin:10px 0 6px">
+        <span>📈 ${esc(name)} <span class="code">${esc(code)}</span> · 60日K线</span>
+        <button class="btn btn-mini" data-act="close-kline">✕ 收起</button>
+      </div>${inner}
+      <div class="muted" style="font-size:11px;margin-top:4px">蜡烛图 + 成交量柱 · 橙线 MA5 / 紫线 MA20 · 数据源 /api/history（腾讯日K）</div>
+    </div>`;
+  }
+
+  // 异步加载某股票 K 线；序号防竞态
+  async function loadKline(code) {
+    if (!code) return;
+    if (klineCode !== code) { klineCode = code; klineData = null; }
+    const seq = ++klineSeq;
+    klineData = { code, klines: [], loading: true };
+    if (ctx) ctx.onRender();
+    try {
+      const klines = await M.fetchKlines(code, 60);
+      if (seq !== klineSeq) return; // 已切换到别的股票
+      klineData = { code, klines, loading: false, at: Date.now() };
+    } catch (e) {
+      if (seq !== klineSeq) return;
+      klineData = { code, klines: [], loading: false, error: e.message || 'K线加载失败' };
+    }
+    if (ctx) ctx.onRender();
   }
 
   function renameHTML(m) {
@@ -694,6 +1626,7 @@
       const dead = m.status === 'liquidated';
       const selected = selectedMemberId === m.id;
       const power = m.powerNav;
+      const hpNow = dead ? 0 : (m.hp == null ? C.memberMaxHp : m.hp);
       const lossStr = m.warLoss >= 0 ? ('战损 -' + m.warLoss.toFixed(4)) : ('战意 +' + Math.abs(m.warLoss).toFixed(4));
       const st = E.stanceById(m.stance);
       const lv = m.level || 1;
@@ -713,10 +1646,12 @@
             <div class="hero-job">${st.icon} ${esc(st.name)} · ${esc(cls.passiveName)}</div>
           </div>
         </div>
-        <div class="hp-label" style="margin:6px 0 2px"><span>总战斗力（净值）</span><b>${nav(power)}</b></div>
-        ${hpBar(clamp((power - C.liquidationNav) / (1.3 - C.liquidationNav), 0, 1), 'hero' + (power <= 0.8 ? ' low' : ''))}
-        <div class="hero-money"><span>账户净值 / 折算</span><span>${nav(m.accountNav)} · ${money(value)}</span></div>
-        <div class="hero-pos">${lossStr} · ${E.positionsOf(m).length} 只持仓 · 现金 ${money(m.cash)}</div>
+        <div class="hp-label" style="margin:6px 0 2px"><span>❤️ 队员血量</span><b>${hpNow} / ${C.memberMaxHp}</b></div>
+        ${hpBar(clamp(hpNow / C.memberMaxHp, 0, 1))}
+        <div class="hp-label" style="margin:6px 0 2px"><span>总战斗力（组合净值）</span><b>${nav(m.accountNav)}</b></div>
+        ${hpBar(clamp((m.accountNav - C.liquidationNav) / (1.3 - C.liquidationNav), 0, 1), 'hero' + (m.accountNav <= 0.8 ? ' low' : ''))}
+        <div class="hero-money"><span>组合净值 / 折算</span><span>${nav(m.accountNav)} · ${money(value)}</span></div>
+        <div class="hero-pos">${E.positionsOf(m).length} 只持仓 · 现金 ${money(m.cash)}${m.warLoss ? ' · ' + lossStr : ''}</div>
         <div class="hero-pos">胜率 ${winRate}% · 连胜 ${m.streak || 0} · 输出 ${(m.totalDmg || 0).toFixed(1)}万 · 经验 ${m.xp || 0}/${xpNeed}</div>
         ${E.talentPointsOf(m) > 0 ? `<div class="hero-pos"><span class="tag gold">🎖️ ${E.talentPointsOf(m)} 点天赋可分配</span></div>` : ''}
         ${dead
@@ -775,9 +1710,8 @@
       <button class="btn btn-small" data-act="auto-selected" ${canTrade ? '' : 'disabled'}>✨ 一键配仓</button>
     </div>
     <div class="account-grid">
-      <div class="stat-box"><small>总战斗力净值</small><b>${nav(m.powerNav)}</b></div>
-      <div class="stat-box"><small>真实账户净值</small><b>${nav(m.accountNav)}</b></div>
-      <div class="stat-box"><small>累计战损</small><b class="${m.warLoss > 0 ? 'pnl-down' : 'pnl-up'}">${m.warLoss >= 0 ? '-' + m.warLoss.toFixed(4) : '+' + Math.abs(m.warLoss).toFixed(4)}</b></div>
+      <div class="stat-box"><small>总战斗力（组合净值）</small><b>${nav(m.accountNav)}</b></div>
+      <div class="stat-box"><small>❤️ 队员血量</small><b>${m.hp == null ? C.memberMaxHp : m.hp} / ${C.memberMaxHp}</b></div>
       <div class="stat-box"><small>可用现金</small><b>${money(m.cash)}</b></div>
     </div>
     <div class="stance-bar"><span>🎯 战斗姿态</span>${D.STANCES.map(st =>
@@ -788,8 +1722,20 @@
     <div class="subhead"><span>📈 战斗力净值曲线</span><span class="muted">折算资金 ${money(m.powerNav * C.capitalPerMember)}</span></div>
     ${navSparkline(state, m.id)}`;
 
+    // A5：持仓迷你走势线缓存（code → klines），hover 浮盈列显示 sparkline
+    const sparkCache = {};
+    function sparkFor(code) {
+      if (!sparkCache[code]) {
+        // 懒加载：首次 hover 时异步拉取，渲染时若已有则直接用
+        if (M.getMode() !== 'demo') {
+          M.fetchKlines(code, 20).then(k => { sparkCache[code] = k; });
+        }
+        sparkCache[code] = null;
+      }
+      return sparkCache[code];
+    }
     const holdings = posList.length ? `<div class="table-wrap"><table>
-      <thead><tr><th>股票</th><th>板块</th><th>数量</th><th>成本</th><th>现价</th><th>市值</th><th>浮盈</th><th>操作</th></tr></thead>
+      <thead><tr><th>股票</th><th>板块</th><th>品阶</th><th>数量</th><th>成本</th><th>现价</th><th>市值</th><th>浮盈 / 走势</th><th>操作</th></tr></thead>
       <tbody>${posList.map(pos => {
         const s = E.stockByCode(pos.code);
         const q = state.snapshot && state.snapshot.stocks[pos.code] ? state.snapshot.stocks[pos.code].price : pos.cost;
@@ -797,23 +1743,33 @@
         const profit = mv - pos.cost * pos.qty;
         const sellable = E.sellableQty(state, m, pos.code);
         const locked = pos.qty - sellable;
+        // B2 装备品阶
+        const rar = E.rarityOf(pos.code, state);
+        const rarDot = `<span class="rarity-dot" style="background:${rar.color}" title="${rar.name} · 输出+${(rar.dmgBonus * 100).toFixed(0)}%"></span>${rar.name}`;
+        // A5：持仓迷你走势线缓存
+        const kl = sparkFor(pos.code);
+        const spark = kl && kl.length > 1 && root.GameKline
+          ? `<div class="spark-wrap" title="近20日走势">${root.GameKline.sparkline(kl, { width: 110, height: 30 })}</div>` : '';
         return `<tr>
           <td><span class="stock-name">${esc(s.name)}</span><br><span class="code">${s.code}</span></td>
           <td>${esc(s.sector)}</td>
+          <td>${rarDot}</td>
           <td>${pos.qty}${locked ? `<br><span class="code">T+1锁${locked}</span>` : ''}</td>
           <td>${pos.cost.toFixed(2)}</td><td>${q.toFixed(2)}</td><td>${money(mv)}</td>
-          <td class="${profit >= 0 ? 'pnl-up' : 'pnl-down'}">${profit >= 0 ? '+' : ''}${money(profit)}</td>
+          <td class="${profit >= 0 ? 'pnl-up' : 'pnl-down'}">${profit >= 0 ? '+' : ''}${money(profit)}${spark}</td>
           <td><button class="btn btn-mini row-btn" data-act="sell" data-code="${s.code}" data-lots="1" ${sellable < 100 || !canTrade ? 'disabled' : ''}>卖1手</button>
           <button class="btn btn-mini row-btn" data-act="sell-half" data-code="${s.code}" ${sellable < 200 || !canTrade ? 'disabled' : ''}>半仓</button>
           <button class="btn btn-mini row-btn" data-act="sell" data-code="${s.code}" data-lots="all" ${sellable < 100 || !canTrade ? 'disabled' : ''}>全卖</button></td>
         </tr>`;
       }).join('')}</tbody></table></div>` : '<div class="empty-hint">尚未建仓。现金 100 万待命；空仓在指数下跌日也能跑赢并造成输出。</div>';
 
-    const pool = D.STOCKS.concat(Object.values(state.extraStocks || {}));
+    // v2.1 股票池扩容：基础池 36 + 沪深300（universe）+ 自选股（去重）
+    const pool = buildStockPool(state);
     const customCount = Object.keys(state.extraStocks || {}).length;
+    const hs300Count = Math.max(0, pool.length - D.STOCKS.length - customCount);
     const options = pool.map(s => {
       const q = state.snapshot && state.snapshot.stocks[s.code];
-      return `<option value="${s.code}">${s.code} ${esc(s.name)}${s.custom ? ' ⭐' : ''} · ${q ? q.price.toFixed(2) + ' (' + chgPct(q.chgPct) + ')' : '无行情'}</option>`;
+      return `<option value="${s.code}" ${s.code === buyCodeSelected ? 'selected' : ''}>${s.code} ${esc(s.name)}${s.custom ? ' ⭐' : ''} · ${q ? q.price.toFixed(2) + ' (' + chgPct(q.chgPct) + ')' : '无行情'}</option>`;
     }).join('');
     const form = `<div class="trade-form">
       <div style="flex:1;min-width:180px"><label>选择真实A股</label><select id="buy-code">${options}</select></div>
@@ -849,11 +1805,13 @@
         <td>${q ? price.toFixed(2) : '—'}</td>
         <td class="${q ? (q.chgPct >= 0 ? 'pnl-up' : 'pnl-down') : ''}">${q ? chgPct(q.chgPct) : '—'}</td>
         <td>${money(price * C.lotSize)}</td>
-        <td><button class="btn btn-mini row-btn" data-act="pick-stock" data-code="${s.code}" ${canTrade ? '' : 'disabled'}>选</button></td>
+        <td><button class="btn btn-mini row-btn" data-act="pick-stock" data-code="${s.code}" ${canTrade ? '' : 'disabled'}>选</button>
+        <button class="btn btn-mini row-btn" data-act="show-kline" data-code="${s.code}" title="查看60日K线">📈</button>
+        <button class="btn btn-mini row-btn" data-act="appraise-stock" data-code="${s.code}" title="六指标鉴宝">🔍</button></td>
       </tr>`;
     }).join('');
 
-    const list = `<div class="subhead"><span>📋 股票池（${filtered.length}只${customCount ? ' · 含自选 ' + customCount + ' 只' : ''}）</span></div>
+    const list = `<div class="subhead"><span>📋 股票池（${filtered.length}只 · 基础${D.STOCKS.length} + 沪深300 + 自选${customCount}）</span></div>
       <div class="table-wrap" style="max-height:250px;margin-top:6px"><table>
         <thead><tr><th>名称/代码</th><th>板块</th><th>现价</th><th>涨跌幅</th><th>1手约</th><th></th></tr></thead>
         <tbody>${listRows || '<tr><td colspan="6" class="empty-hint">无匹配股票</td></tr>'}</tbody>
@@ -882,7 +1840,9 @@
       marketHTML = `<div class="subhead" style="margin-top:10px"><span>🌐 全市场搜索结果</span><span class="muted">添加后存入本存档自选股池</span></div>${inner}`;
     }
 
-    return head + `<div class="subhead">💼 ${esc(m.name)} 的持仓（T+1 按真实交易日）</div>` + holdings + filterBox + form + list + marketHTML;
+    // K 线展示区：选中某只股票后在表单上方画 60 日 K 线 + 成交量 + MA
+    const klineBox = klineHTML(state, m);
+    return head + `<div class="subhead">💼 ${esc(m.name)} 的持仓（T+1 按真实交易日）</div>` + holdings + filterBox + klineBox + form + list + marketHTML;
   }
 
   function renderReportModal(state, report) {
@@ -899,31 +1859,51 @@
     const cell = rr => {
       if (!rr || rr.kind === 'dead') return '<span class="muted">魔王已倒</span>';
       const diff = E.signed(rr.diffPP, 2) + 'pp';
-      if (rr.kind === 'hit') return `<b class="pnl-up">${diff} → 输出 ${rr.dmg.toFixed(1)} 万${rr.crit ? ' 💥暴击' : ''}${rr.hot ? ' 🔥' : ''}</b>`
+      if (rr.kind === 'hit') return `<b class="pnl-up">${diff} → 输出 ${Number(rr.dmg || 0).toFixed(2)} 万${rr.crit ? ' 💥暴击' : ''}</b>`
         + (rr.phase && rr.phase !== '常规阶段' ? `<br><span class="code">${esc(rr.phase)}</span>` : '');
-      if (rr.kind === 'hurt') return `<b class="pnl-down">${diff} → 战损 -${rr.navLoss.toFixed(4)}</b>`
-        + (rr.phase && rr.phase !== '常规阶段' ? `<br><span class="code">${esc(rr.phase)}</span>` : '');
+      if (rr.kind === 'hurt') {
+        // 兼容旧战报（navLoss）与新规则（hpLoss）
+        const txt = rr.hpLoss != null ? ('HP -' + rr.hpLoss) : ('战损 -' + Number(rr.navLoss || 0).toFixed(4));
+        return `<b class="pnl-down">${diff} → ${txt}</b>`
+          + (rr.phase && rr.phase !== '常规阶段' ? `<br><span class="code">${esc(rr.phase)}</span>` : '');
+      }
       return `<span class="muted">${diff} 平手</span>`;
     };
 
+    // A3：战报魔王卡片按 activeBosses 动态生成（兼容旧报告缺字段时回退 sse/star）
+    const repBosses = (report.activeBosses && report.activeBosses.length)
+      ? report.activeBosses : ['sse', 'star'];
+    const repIndexChg = report.indexChg || {};
+    const bossCards = repBosses.map(bid => {
+      const b = D.BOSSES.find(x => x.id === bid);
+      if (!b) return '';
+      const bs = state.bosses[bid];
+      const chg = repIndexChg[bid] != null ? repIndexChg[bid] : (bid === 'sse' ? report.sse : bid === 'star' ? report.star : 0);
+      return `<div class="index-card"><div><b>${esc(b.name)} · ${esc(b.fullName || b.indexCode)}</b><br><span class="muted">剩余 ${bs ? bs.hp.toFixed(1) : '—'} / ${bs ? bs.maxHp.toFixed(1) : '—'} 万</span></div>
+        <div class="big ${chg >= 0 ? 'pnl-up' : 'pnl-down'}">${chgPct(chg * 100)}</div></div>`;
+    }).join('');
+    // 队员表格列也按本周魔王动态生成
+    const bossCols = repBosses.map(bid => {
+      const b = D.BOSSES.find(x => x.id === bid);
+      return `<th>vs ${esc(b ? b.name : bid)}</th>`;
+    }).join('');
+    const bossCells = r => repBosses.map(bid => `<td>${cell(r.vs[bid])}</td>`).join('');
+
     body.innerHTML = `
-      <div class="index-row">
-        <div class="index-card"><div><b>沪指铁卫 · 上证指数</b><br><span class="muted">剩余 ${state.bosses.sse.hp.toFixed(1)} / ${state.bosses.sse.maxHp.toFixed(1)} 万</span></div>
-          <div class="big ${report.sse >= 0 ? 'pnl-up' : 'pnl-down'}">${chgPct(report.sse * 100)}</div></div>
-        <div class="index-card"><div><b>科创炎魔 · 科创50</b><br><span class="muted">剩余 ${state.bosses.star.hp.toFixed(1)} / ${state.bosses.star.maxHp.toFixed(1)} 万</span></div>
-          <div class="big ${report.star >= 0 ? 'pnl-up' : 'pnl-down'}">${chgPct(report.star * 100)}</div></div>
-      </div>
+      <div class="index-row">${bossCards}</div>
       <div class="codex-section">
         <h3>📊 出战队员战斗明细 · ${esc(report.date)} ${report.source === 'demo-simulated' ? '（离线演示行情）' : '（真实行情）'}</h3>
         <div class="table-wrap" style="max-height:none"><table>
-          <thead><tr><th>队员</th><th>真实净值涨幅</th><th>vs 上证</th><th>vs 科创</th><th>倍率 / 加成</th><th>战斗后总战斗力</th><th>状态</th></tr></thead>
+          <thead><tr><th>队员</th><th>真实净值涨幅</th>${bossCols}<th>倍率 / 加成</th><th>战斗后总战斗力</th><th>状态</th></tr></thead>
           <tbody>${report.rows.map(r => `<tr>
             <td><span class="stock-name">${esc(r.name)}</span><br><span class="code">Lv.${r.level || 1} ${esc(r.className)}</span></td>
             <td class="${r.investRet >= 0 ? 'pnl-up' : 'pnl-down'}"><b>${pct(r.investRet)}</b></td>
-            <td>${cell(r.vs.sse)}</td><td>${cell(r.vs.star)}</td>
+            ${bossCells(r)}
             <td class="code">${r.mults ? '输出 ×' + r.mults.dmg.toFixed(2) + '<br>承伤 ×' + r.mults.taken.toFixed(2) : '—'}
-              ${r.mults && r.mults.setBonus >= 2 ? `<br>${r.mults.setBonus}件套` : ''}</td>
-            <td><b>${nav(r.afterPowerNav)}</b>${r.healReceived ? `<br><span class="code pnl-up">回血 +${r.healReceived.toFixed(4)}</span>` : ''}
+              ${r.mults && r.mults.setBonus >= 2 ? `<br>${r.mults.setBonus}件套` : ''}
+              ${r.mults && r.mults.blessed ? `<br>🍀抄底×${r.mults.blessed}` : ''}
+              ${r.mults && r.mults.gradePenalty ? `<br>⚠️D级×${r.mults.gradePenalty}` : ''}</td>
+            <td><b>${nav(r.afterPowerNav)}</b>${r.hpAfter != null ? `<br><span class="code">❤️ HP ${r.hpAfter}</span>` : ''}${r.healReceived ? `<br><span class="code pnl-up">回血 +${r.healReceived} HP</span>` : ''}
               ${r.levelUp ? `<br><span class="code pnl-up">⬆ Lv.${r.level} (+${r.xpGained}XP)</span>` : ''}</td>
             <td>${r.liquidated ? '<span class="tag bad">清盘</span>' : (r.revived ? '<span class="tag good">圣光复活</span>' : '')}
               ${r.talentPoints ? `<br><span class="tag gold">${r.talentPoints}天赋点</span>` : ''}</td>
@@ -944,7 +1924,11 @@
       ${state.runAchievements.length ? `<div class="codex-section"><h3>🏅 本场解锁成就</h3><div class="ach-grid">${state.runAchievements.map(id => {
         const a = D.ACHIEVEMENTS.find(x => x.id === id);
         return a ? `<div class="ach"><b>${esc(a.name)}</b>${esc(a.desc)}</div>` : '';
-      }).join('')}</div></div>` : ''}`;
+      }).join('')}</div></div>` : ''}
+      <div class="share-card-wrap">
+        <button class="btn btn-small" data-act="share-card" id="btn-share-card">📸 生成分享卡 PNG</button>
+        <span class="muted" id="share-card-status" style="font-size:11px;margin-left:8px"></span>
+      </div>`;
 
     foot.innerHTML = terminal
       ? (state.phase === 'victory'
@@ -957,17 +1941,20 @@
   function codexHTML() {
     return `
       <div class="codex-section"><h3>一、核心架构</h3>
-        <p>玩家是「回本之家」公会团长。<b>每招募 1 名队员，就给他开一个独立的 100 万模拟账户，净值 1.0000 起步；净值即总战斗力</b>。你先建队员，再单独为他组织持仓，不是团队分仓。花名册人数不限，每个交易日最多派 <b>4 人</b>出战；跑赢指数就打魔王，跑输就从战斗力净值里直接扣战损。</p>
+        <p>玩家是「回本之家」公会团长。<b>每招募 1 名队员，就给他开一个独立的 100 万模拟账户，净值 1.0000 起步（组合净值 = 总战斗力，绿条显示）</b>。你先建队员，再单独为他组织持仓，不是团队分仓。花名册人数不限，每个交易日最多派 <b>4 人</b>出战；团队整体跑赢指数就打魔王，跑输则每名出战队员扣个人血量（红条，满血 ${C.memberMaxHp}）。</p>
       </div>
-      <div class="codex-section"><h3>二、结算公式（真实行情）</h3>
+      <div class="codex-section"><h3>二、结算公式（真实行情 · v2.2 血量规则）</h3>
         <div class="formula">
-          真实账户净值 = (现金 + 持仓×真实收盘价) ÷ 100万<br>
-          当日净值涨幅 R = 今日真实账户净值 ÷ 上次结算净值 − 1<br>
-          Δ = (R − 对应指数当日涨幅) × 100（百分点）<br>
-          Δ &gt; 0：输出 = 昨日总战斗力 × Δ × 魔王受击系数 × 职业 × 专精(1.10) × 暴击(1.5) × 计策（单位：万战斗力点）<br>
-          Δ &lt; 0：战损(万点) = 昨日总战斗力 × |Δ| × 魔王反击系数 × 职业减伤 × 全队光环 × 计策<br>
-          战斗力净值扣减 = 战损(万点) ÷ 100（1万战斗力点 = 0.0100 净值）<br>
-          总战斗力 = 真实账户净值 − 累计战损；跌破 ${nav(C.liquidationNav)} 清盘。
+          队员组合净值 = (现金 + 持仓×真实收盘价) ÷ 100万<br>
+          团队当日涨幅 R = 全体出战队员组合净值合计 ÷ 上日合计 − 1<br>
+          超额 Δ = (R − 对应指数当日涨幅) × 100（百分点）<br>
+          Δ &gt; 0：BOSS 基准扣血 = Δ × ${C.bossDamagePerPP}（例：指数 −1%、团队 +1% → Δ=2 → 基准 2×10000 = 2 万），
+          再乘旧版全部输出倍率：受击系数 × 职业 × 等级/天赋 × 姿态 × 阵型 × 羁绊 × 科技 × 队长 × 套装 × 热点 × 圣物 × 抄底 × 专精(1.10) × 暴击(1.5) × 魔王机制<br>
+          Δ &lt; 0：<b>每名</b>队员 HP 基准扣血 = |Δ| × ${C.memberDamagePerPP}（例：BOSS +1%、团队 −1% → Δ=−2 → 基准 200），
+          再乘旧版全部承伤倍率：魔王反击系数 × 职业减伤 × 姿态 × 阵型 × 科技 × 羁绊 × 天赋 × 魔王机制<br>
+          伤害/扣血按队员逐人计算倍率后按团队口径汇总；BOSS 血量显示单位为「万」（1 万 = 10000 点），队员满血 ${C.memberMaxHp}。<br>
+          回血：牧师祷言 / 计策「复盘奶茶」等原有技能照常生效；每 <b>14 个交易日</b>自动休整，全员 HP 回满。<br>
+          清盘：队员 HP 归零，或组合净值跌破 ${nav(C.liquidationNav)}，即清盘退场（可 20 声望重新募资满血回归）。
         </div>
         <p class="muted">指数采用真实上证指数 000001.SH 与科创50 000688.SH；交易按 100 股/手、T+1（按真实交易日锁定）、佣金万2.5最低5元、卖出印花税0.05%、主板±10%/科创创业板±20%。</p>
       </div>
@@ -975,14 +1962,16 @@
         <div class="ach-grid">${D.CLASSES.map(c => `<div class="ach"><b>${c.icon} ${esc(c.name)}</b>【${esc(c.passiveName)}】${esc(c.passiveDesc)}<br><span class="muted">专精：${esc(c.affinitySector)}</span></div>`).join('')}</div>
       </div>
       <div class="codex-section"><h3>四、队员养成与组合机制</h3>
+        <p class="muted">✅ v2.2 起：新规则只把伤害/扣血的<b>基数</b>换成「团队超额 × 10000 / 差值 × 100」；旧版全部倍率与魔王机制（职业/等级/姿态/阵型/羁绊/科技/热点/套装/圣物/鉴宝/暴击/魔王机制）<b>照常叠加</b>，逐队员计算后汇总。</p>
         <ul>
           <li><b>重命名</b>：点队员卡右上角 ✏️ 随时改代号，历史战报与交易流水同步改名，持仓/等级/净值不变。</li>
-          <li><b>等级与称号</b>：等级上限 500 级；结算获得经验（出战保底 10、全胜 +8、暴击 +5）。成长收益递减：前 50 级快速成长，之后渐缓趋近输出 +30% / 战损 -15% 封顶；每 5 级 1 天赋点（满级 100 点）；每 20 级晋升一个称号，从「见习韭菜」一路到「传说股神」，共 26 阶。</li>
+          <li><b>等级与称号</b>：等级上限 500 级；结算获得经验（出战保底 10、全胜 +8、暴击 +5）；每 5 级 1 天赋点（满级 100 点）；每 20 级晋升一个称号，从「见习韭菜」一路到「传说股神」，共 26 阶。</li>
           <li><b>战斗姿态</b>：队员交易台切换「满仓突击 / 攻守均衡 / 风控守势」，分别对应进攻、均衡与回撤控制。</li>
-          <li><b>阵型与羁绊</b>：均衡阵 / 锋矢阵（前 2 位主攻）/ 铁桶阵；同职业 +8% 输出、三职业以上战损 -8%、满编 +5% 输出与 +1 声望、同板块跨队员共振 +5%。</li>
-          <li><b>套装与热点</b>：单人持有同板块 ≥2 只 2 件套（+5% 输出）、≥3 只 3 件套（+8% 输出 / -5% 战损）；金十快讯识别的热点板块命中持仓时输出 +6%，点快讯里的 🔥 板块标签可直接筛选股票池。</li>
-          <li><b>队长与公会科技</b>：指定出战队长输出 +10%；用声望升级投研部（输出）、风控部（减战损）、交易通道（手续费折扣），最高各 3 级。</li>
-          <li><b>魔王阶段</b>：魔王血量 ≤50% 进入狂暴阶段、≤25% 进入终局形态，反击与受击随之增强。</li>
+          <li><b>阵型与羁绊</b>：均衡阵 / 锋矢阵（前 2 位主攻）/ 铁桶阵；同职业、三职业以上、满编（+1 声望）、同板块跨队员共振。</li>
+          <li><b>套装与热点</b>：单人持有同板块 ≥2 只 / ≥3 只套装；金十快讯识别的热点板块命中持仓，点快讯里的 🔥 板块标签可直接筛选股票池。</li>
+          <li><b>队长与公会科技</b>：指定出战队长；用声望升级投研部、风控部、交易通道（手续费折扣），最高各 3 级。</li>
+          <li><b>魔王阶段</b>：魔王血量 ≤50% 进入狂暴阶段、≤25% 进入终局形态（战报会标注阶段）。</li>
+          <li><b>声望</b>：每日登录自动 +30（可累计，漏登补发最多 30 天）；每个交易日结算 +2 + 累计总输出/12 的取整 + 满编 1；击破本周全部魔王额外 +25。</li>
         </ul>
         <div class="ach-grid">${D.STANCES.map(s => `<div class="ach"><b>${s.icon} ${esc(s.name)}</b>${esc(s.desc)}</div>`).join('')}</div>
         <div class="ach-grid" style="margin-top:6px">${D.FORMATIONS.map(f => `<div class="ach"><b>${f.icon} ${esc(f.name)}</b>${esc(f.desc)}</div>`).join('')}</div>
@@ -996,8 +1985,8 @@
           <li><b>招募</b>：用声望招募新队员，每人自带 1.0000 净值 / 100 万，可随时改名。</li>
           <li><b>建仓</b>：点开队员，在真实 A 股池里自行买卖（或一键配仓），T+1 按真实交易日。</li>
           <li><b>编队</b>：勾选最多 4 人出战，设置队长、姿态、阵型和公会科技；其余候补或继续各自跑净值。</li>
-          <li><b>结算</b>：每个真实交易日只可结算一次，按真实指数与持仓更新战斗力、打 BOSS / 扣战损。</li>
-          <li><b>养成</b>：输出积累声望 → 升级科技 / 招更多队员 / 重募清盘者 / 通关开更高周目。</li>
+          <li><b>结算</b>：每个真实交易日只可结算一次，按团队组合涨幅 vs 指数结算：跑赢打 BOSS 血量，跑输扣每名队员个人血量。</li>
+          <li><b>养成</b>：结算与每日登录积累声望 → 升级科技 / 招更多队员 / 重募清盘者 / 通关开更高周目。</li>
         </ul>
       </div>
       <div class="codex-section"><h3>七、成就墙</h3>
@@ -1038,12 +2027,17 @@
     document.getElementById('hud-renown').textContent = '声望 ' + state.renown;
     document.getElementById('hud-chapter').textContent = `第 ${state.chapter} 周目`;
     document.getElementById('hud-mode').textContent = state.mode === 'demo' ? '离线演示' : '实时行情';
-    // 顶栏指数快讯：上证指数 / 科创50 实时价 + 涨跌幅
-    [['hud-idx-sse', 'sse'], ['hud-idx-star', 'star']].forEach(([elId, key]) => {
+    // 顶栏指数快讯：按本周值守魔王动态显示（最多 3 个）
+    const hudBossIds = (state.activeBosses && state.activeBosses.length ? state.activeBosses : ['sse', 'star']).slice(0, 3);
+    ['hud-idx-sse', 'hud-idx-star', 'hud-idx-extra'].forEach((elId, i) => {
       const el = document.getElementById(elId);
       if (!el) return;
+      const key = hudBossIds[i];
+      if (!key) { el.style.display = 'none'; return; }
+      el.style.display = '';
       const q = indexQuote(state, key);
-      if (!q) { el.innerHTML = '<span class="iq-name">' + (key === 'sse' ? '上证' : '科创50') + '</span> --'; return; }
+      const b = D.BOSSES.find(x => x.id === key);
+      if (!q) { el.innerHTML = '<span class="iq-name">' + (b ? b.name : key) + '</span> --'; return; }
       el.className = 'hud-chip idx-chip ' + q.dir;
       el.innerHTML = `<span class="iq-name">${esc(q.name)}</span> ${fmtIndexPrice(q.price)} `
         + `<b class="iq-chg">${q.chgStr} ${chgPct(q.chgPct)}</b>`;
@@ -1051,11 +2045,19 @@
     const names = { roster: '招募与编队', trade: '交易进行中', report: '战报结算', victory: '屠魔成功', defeat: '挑战失败' };
     document.getElementById('phase-badge').textContent = names[state.phase] || '';
     document.getElementById('boss-list').innerHTML = renderBosses(state);
+    renderSectorBoss(state);
     renderHealth(state);
     renderRisk(state);
     document.getElementById('news-slot').innerHTML = renderNews(state);
     document.getElementById('guild-slot').innerHTML = renderGuild(state);
     document.getElementById('tactic-slot').innerHTML = renderTactics(state);
+    renderStrategist(state);
+    renderScout();
+    renderAppraise();
+    renderRadar();
+    // S5 名人堂：入口在「组合总览」弹窗底部，主界面不再渲染常驻卡片
+    const hallSlot = document.getElementById('hall-slot');
+    if (hallSlot) hallSlot.innerHTML = '';
     document.getElementById('squad-slot').innerHTML = renderRoster(state);
     document.getElementById('trade-slot').innerHTML = renderTrade(state);
 
@@ -1082,7 +2084,7 @@
   }
 
   function bindEvents() {
-    document.addEventListener('click', ev => {
+    document.addEventListener('click', async ev => {
       const el = ev.target.closest('[data-act]');
       if (!el) return;
       const act = el.getAttribute('data-act');
@@ -1107,7 +2109,40 @@
         }
         return;
       }
+      if (act === 'share-card') {
+        const st = document.getElementById('share-card-status');
+        const rep = state.history && state.history.length ? state.history[state.history.length - 1] : null;
+        if (!rep) { toast('暂无战报可分享'); return; }
+        if (st) st.textContent = '生成中…';
+        root.GameShare.download(rep, state)
+          .then(name => { if (st) st.textContent = '已下载 ' + name; toast('分享卡已生成：' + name); })
+          .catch(e => { if (st) st.textContent = ''; toast('生成失败：' + (e.message || e)); });
+        return;
+      }
       if (act === 'select-member') { selectedMemberId = id; render(state); return; }
+      if (act === 'show-kline') {
+        const code = el.getAttribute('data-code');
+        if (!code) return;
+        if (klineCode === code && klineData && !klineData.loading) {
+          klineCode = null; klineData = null; klineSeq++;
+          render(state);
+        } else {
+          loadKline(code);
+        }
+        return;
+      }
+      if (act === 'appraise-stock') {
+        const code = el.getAttribute('data-code');
+        if (!code) return;
+        appraiseCode = code; radarCode = code;
+        loadAppraise(code); loadRadar(code);
+        return;
+      }
+      if (act === 'close-kline') {
+        klineCode = null; klineData = null; klineSeq++;
+        render(state);
+        return;
+      }
       if (act === 'open-rename') {
         const m = state.members.find(x => x.id === id);
         if (!m) return;
@@ -1255,12 +2290,24 @@
       else if (act === 'formation') { res = E.setFormation(state, id); }
       else if (act === 'captain') { res = E.setCaptain(state, id); }
       else if (act === 'tech') { res = E.upgradeTech(state, id); }
-      else if (act === 'talent') { res = E.upgradeTalent(state, id, el.getAttribute('data-branch')); }
+      else if (act === 'talent') { res = E.upgradeTalent(state, id, el.getAttribute('data-branch')); if (res.ok) sfx('levelup'); }
       else if (act === 'respec') { res = E.respecTalents(state, id); }
       else if (act === 'auto-selected') { res = E.autoBuild(state, selectedMemberId); }
       else if (act === 'buy') {
-        res = E.tradeBuy(state, selectedMemberId, document.getElementById('buy-code').value,
-          Number(document.getElementById('buy-lots').value));
+        const code = document.getElementById('buy-code').value;
+        const lots = Number(document.getElementById('buy-lots').value);
+        // A2：下单前拉鉴宝数据，注入 blessing/grade 标记
+        const ind = await M.fetchIndicators(code, 120) || await M.fetchIndicatorsLocal(code, 120);
+        const rep = ind ? buildAppraiseReport(ind) : null;
+        res = E.tradeBuyWithMeta(state, selectedMemberId, code, lots, {
+          blessing: rep && rep.rsi != null && rep.rsi < 30,
+          grade: rep ? rep.grade : null
+        });
+        if (res.ok) sfx('buy');
+        if (res.ok && rep) {
+          const tag = rep.grade === 'D' ? ' ⚠️D级警告' : (rep.rsi != null && rep.rsi < 30 ? ' 🍀抄底符' : '');
+          res.msg += tag;
+        }
       }
       else if (act === 'buy-frac') {
         // 快捷仓位：按现金 × 仓位比例反推手数（含佣金上限校验）
@@ -1279,7 +2326,12 @@
         }
         if (n < 1) { toast('现金不足以买入 1 手（' + s.name + ' 现价 ' + q.price.toFixed(2) + '）'); return; }
         document.getElementById('buy-lots').value = n;
-        res = E.tradeBuy(state, selectedMemberId, code, n);
+        const ind = await M.fetchIndicators(code, 120) || await M.fetchIndicatorsLocal(code, 120);
+        const rep = ind ? buildAppraiseReport(ind) : null;
+        res = E.tradeBuyWithMeta(state, selectedMemberId, code, n, {
+          blessing: rep && rep.rsi != null && rep.rsi < 30,
+          grade: rep ? rep.grade : null
+        });
       }
       else if (act === 'sell') {
         const code = el.getAttribute('data-code');
@@ -1288,6 +2340,7 @@
         const pos = E.positionsOf(m).find(p => p.code === code);
         const n = lots === 'all' ? Math.floor(E.sellableQty(state, m, code) / C.lotSize) : Number(lots);
         res = E.tradeSell(state, selectedMemberId, code, n);
+        if (res.ok) sfx('sell');
       }
       else if (act === 'sell-half') {
         // 半仓卖出：卖出可卖数量的一半（向下取整到整手）
@@ -1296,9 +2349,11 @@
         const sellable = m ? E.sellableQty(state, m, code) : 0;
         const n = Math.floor(sellable / 2 / C.lotSize);
         res = E.tradeSell(state, selectedMemberId, code, n);
+        if (res.ok) sfx('sell');
       }
       else if (act === 'pick-stock') {
         const code = el.getAttribute('data-code');
+        buyCodeSelected = code;
         const sel = document.getElementById('buy-code');
         if (sel) sel.value = code;
         toast('已选中 ' + E.stockByCode(code).name);
@@ -1312,6 +2367,11 @@
       else if (act === 'settle') {
         res = E.settleDay(state);
         if (res.ok) {
+          // A5：结算音效（胜利/失败/普通）
+          if (state.phase === 'victory') sfx('victory');
+          else if (state.phase === 'defeat') sfx('defeat');
+          else sfx('bossHurt');
+          if (res.report && res.report.crits > 0) sfx('crit');
           if (state.phase === 'victory' || state.phase === 'defeat') {
             if (!state.committed) { state.committed = true; E.commitRun(state); }
             E.clearRun();
@@ -1342,8 +2402,117 @@
         M.setMode(next);
         state.mode = next;
         E.saveRun(state);
+        sfx('click');
         toast(next === 'demo' ? '已切换离线演示（模拟行情）' : '已切换实时行情（需本地代理）');
         ctx.onSnapshot(true);
+        return;
+      }
+      else if (act === 'toggle-mute') { toggleMuted(); return; }
+      else if (act === 'toggle-lang') { toggleLang(); return; }
+      if (act === 'export-hall') { exportHallCard(state); return; }
+      if (act === 'open-hall') { renderHallModal(state); return; }
+      if (act === 'close-hall') { const m = document.getElementById('hall-modal'); if (m) m.classList.add('hidden'); return; }
+      if (act === 'open-replay') { openReplay(state); return; }
+      if (act === 'replay-close') { replayData = null; const m = document.getElementById('replay-modal'); if (m) m.classList.add('hidden'); return; }
+      if (act === 'replay-next') { replayNext(); return; }
+      if (act === 'replay-buy') {
+        const rp = replayData;
+        if (!rp) return;
+        const day = rp.klines[rp.idx];
+        const amount = day.close * 100;
+        const fee = Math.max(5, amount * 0.00025);
+        if (rp.cash < amount + fee) { toast('现金不足'); return; }
+        rp.cash = round4(rp.cash - amount - fee);
+        const existing = rp.lots.find(l => l.code === rp.code);
+        if (existing) {
+          const oldCost = existing.cost * existing.qty;
+          existing.qty += 100;
+          existing.cost = (oldCost + amount + fee) / existing.qty;
+        } else {
+          rp.lots.push({ code: rp.code, qty: 100, cost: (amount + fee) / 100 });
+        }
+        rp.trades.push({ side: 'buy', code: rp.code, qty: 100, price: day.close, fee, idx: rp.idx });
+        sfx('buy');
+        renderReplay(state);
+        return;
+      }
+      if (act === 'replay-sell') {
+        const rp = replayData;
+        if (!rp) return;
+        const code = el.getAttribute('data-code');
+        const qty = Number(el.getAttribute('data-qty'));
+        const price = Number(el.getAttribute('data-price'));
+        const lot = rp.lots.find(l => l.code === code);
+        if (!lot || lot.qty < qty) { toast('持仓不足'); return; }
+        const amount = qty * price;
+        const fee = Math.max(5, amount * 0.00025) + amount * 0.0005;
+        rp.cash += amount - fee;
+        rp.lots = rp.lots.filter(l => l.code !== code);
+        rp.trades.push({ side: 'sell', code, qty, price, fee, idx: rp.idx });
+        sfx('sell');
+        renderReplay(state);
+        return;
+      }
+      if (act === 'scout-index') {
+        const next = el.getAttribute('data-id');
+        if (!next || next === scoutIndex || scoutLoading) return;
+        scoutIndex = next;
+        renderScout();
+        return;
+      }
+      if (act === 'scout-cancel') {
+        if (scoutLoading) scoutCancel = true;
+        return;
+      }
+      if (act === 'scout-filter') {
+        const key = el.getAttribute('data-key');
+        if (key && typeof scoutFilters[key] === 'boolean') {
+          scoutFilters[key] = !scoutFilters[key];
+          renderScout();
+        }
+        return;
+      }
+      if (act === 'run-scout') { runScout(state); return; }
+      if (act === 'scout-jump') {
+        const code = el.getAttribute('data-code');
+        if (!code) return;
+        pickScoutStock(state, code);
+        return;
+      }
+      else if (act === 'equip-strategist') {
+        const sid = el.getAttribute('data-strategy');
+        const S = root.GameStrategies;
+        const strat = S && S.STRATEGIES.find(s => s.id === sid);
+        if (!strat) return;
+        if (strategistCard && strategistCard.memberId === id && strategistCard.strategyId === sid) {
+          strategistCard = null;
+          toast('已卸下军师卡');
+        } else {
+          if (state.renown < strat.cost) { toast('声望不足，需要 ' + strat.cost); return; }
+          if (strategistCard && strategistCard.memberId === id) {
+            const old = S.STRATEGIES.find(s => s.id === strategistCard.strategyId);
+            if (old) state.renown += old.cost;
+          }
+          state.renown -= strat.cost;
+          strategistCard = { memberId: id, strategyId: sid };
+          toast('已装备 ' + strat.name + '（-' + strat.cost + ' 声望）');
+          runStrategistBacktest(state, id, sid);
+        }
+        E.saveRun(state);
+        render(state);
+        return;
+      }
+      else if (act === 'unequip-strategist') {
+        if (strategistCard && strategistCard.memberId === id) {
+          const S = root.GameStrategies;
+          const strat = S && S.STRATEGIES.find(s => s.id === strategistCard.strategyId);
+          if (strat) state.renown += strat.cost;
+          strategistCard = null;
+          strategistResults[id] = null;
+          toast('已卸下军师卡，声望已退还');
+          E.saveRun(state);
+          render(state);
+        }
         return;
       }
       else return;
@@ -1373,6 +2542,14 @@
       if (ev.target.id === 'stock-sector') {
         stockSector = ev.target.value;
         render(state);
+      } else if (ev.target.id === 'buy-code') {
+        buyCodeSelected = ev.target.value;
+      } else if (ev.target.getAttribute && ev.target.getAttribute('data-act') === 'scout-opt') {
+        // 侦察兵筛选栏下拉：评分门槛 / 评级 / 板块 / 排序
+        const key = ev.target.getAttribute('data-key');
+        if (key === 'minScore') scoutFilters.minScore = Number(ev.target.value) || 0;
+        else if (key) scoutFilters[key] = ev.target.value;
+        renderScout();
       } else if (ev.target.id === 'curve-member') {
         curveView = 'member:' + ev.target.value;
         renderPortfolioModal(state);
@@ -1444,7 +2621,17 @@
     </div>`;
   }
 
-  function init(context) { ctx = context; bindEvents(); }
+  function init(context) {
+    ctx = context;
+    loadMuted();
+    // S3：i18n 初始化——应用静态文本 + 设置语言按钮初始文本
+    if (root.GameI18n) {
+      root.GameI18n.applyStatic(document);
+      const btn = document.getElementById('btn-lang');
+      if (btn) btn.textContent = root.GameI18n.getLang() === 'en' ? '🌐 中文' : '🌐 EN';
+    }
+    bindEvents();
+  }
 
   function refreshNews() {
     // 轮询刷新时若玩家正在输入关键词，不重绘以免丢失输入焦点
@@ -1453,5 +2640,5 @@
     return loadNews(newsKind, newsKeyword, null, false);
   }
 
-  root.GameUI = { init, render, toast, setError, setHealth, loadNews, refreshNews, avatarSVG, bossSVG, codexHTML };
+  root.GameUI = { init, render, toast, setError, setHealth, loadNews, refreshNews, avatarSVG, bossSVG, codexHTML, QUIPS_EXPORT };
 })(typeof self !== 'undefined' ? self : this);

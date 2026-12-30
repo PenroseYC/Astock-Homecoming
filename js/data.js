@@ -21,6 +21,11 @@
     liquidationNav: 0.7000,      // 总战斗力净值跌破 0.7000 → 清盘退场
     recruitCost: 15,             // 招募一名新队员消耗声望
     initialRenown: 60,
+    dailyLoginRenown: 30,        // 每天首次登录赠送声望（可累计）
+    dailyLoginMaxDays: 30,       // 漏登最多累计补发 30 天
+    memberMaxHp: 10000,          // 队员个人血量上限（魔王反击时扣血）
+    bossDamagePerPP: 10000,      // 团队每超额跑赢指数 1 个百分点 → BOSS 扣血点数
+    memberDamagePerPP: 100,      // 团队每跑输指数 1 个百分点 → 每名出战队员扣血点数
     bossHpGrowthPerChapter: 0.16,
     reviveNav: 0.8500,           // 休整后重新募资的起点净值
     maxLevel: 500,               // 等级上限 500（娱乐向长线养成）
@@ -98,6 +103,7 @@
   ];
 
   // 血量以「万战斗力点」计量：100万本金 × 1个百分点超额 = 1 万战斗力点
+  // A3 魔王轮换：每周随机选 2 名值守；id 对应 server.py INDEX_SECIDS 与前端快照 indices 键
   const BOSSES = [
     {
       id: 'sse',
@@ -105,9 +111,9 @@
       name: '沪指铁卫',
       title: '三千点守门人',
       fullName: '上证指数 · 沪指铁卫',
-      baseHp: 60,
-      dmgCoef: 1.15,             // 跑赢系数（万点 / 百分点 / 净值）
-      atkCoef: 0.75,             // 反击系数（万点 / 百分点 / 净值）→ 折合净值扣减 = 万点/100
+      baseHp: 15,
+      dmgCoef: 1.15,
+      atkCoef: 0.75,
       color: '#c9503b',
       accent: '#f5c26b',
       attackName: '权重压顶',
@@ -119,14 +125,120 @@
       name: '科创炎魔',
       title: '二十厘米狂徒',
       fullName: '科创50 · 科创炎魔',
-      baseHp: 55,
+      baseHp: 14,
       dmgCoef: 1.05,
       atkCoef: 0.85,
       color: '#7b4fd6',
       accent: '#63e6be',
       attackName: '高位回撤',
       quote: '「二十厘米，上方空间无限，下方也是！」'
+    },
+    // ===== A3 轮换副本 =====
+    {
+      id: 'zz1000',
+      indexCode: '000852',
+      name: '千军千魔',
+      title: '中证1000 · 中小票乱斗',
+      fullName: '中证1000 · 千军千魔',
+      baseHp: 14,
+      dmgCoef: 1.10,
+      atkCoef: 0.80,
+      color: '#e67e22',
+      accent: '#f5c26b',
+      attackName: '散户绞杀',
+      quote: '「千军易得，一将难求——你们都是韭菜！」',
+      weeklyOnly: true,
+      mechanic: 'smallcap'
+    },
+    {
+      id: 'gem',
+      indexCode: '399006',
+      name: '创指狂徒',
+      title: '创业板指 · 二十厘米修罗',
+      fullName: '创业板指 · 创指狂徒',
+      baseHp: 13,
+      dmgCoef: 1.12,
+      atkCoef: 0.90,
+      color: '#d94f70',
+      accent: '#63e6be',
+      attackName: '题材绞杀',
+      quote: '「创业板的青春，K线里滚出来！」',
+      weeklyOnly: true,
+      mechanic: 'earlyRage'
+    },
+    {
+      id: 'hs300',
+      indexCode: '000300',
+      name: '白马重骑',
+      title: '沪深300 · 权重铁骑',
+      fullName: '沪深300 · 白马重骑',
+      baseHp: 16,
+      dmgCoef: 1.08,
+      atkCoef: 0.70,
+      color: '#2c6fae',
+      accent: '#f5c26b',
+      attackName: '蓝筹碾压',
+      quote: '「白马股的护城河，比你的本金深。」',
+      weeklyOnly: true,
+      mechanic: 'bluechip'
     }
+  ];
+
+  // A3：每周值守魔王池（从 BOSSES 中随机抽 2 名，固定周种子保证同周一致）
+  const WEEKLY_BOSS_POOL = ['zz1000', 'gem', 'hs300'];
+  const DEFAULT_BOSSES = ['sse', 'star'];
+
+  // ===== v2.0 B1 板块魔王团本：11 大板块周本 =====
+  // 每大板块一名可攻略 BOSS，每周可攻略 1 名；通关掉落「板块圣物」（持有对应板块股票输出永久+5%，全团共享）
+  const SECTOR_BOSSES = [
+    { id: 'baijiu', sector: '白酒', name: '醉卧沙场', title: '白酒魔王', sectorKey: '消费',
+      baseHp: 11, dmgCoef: 1.12, atkCoef: 0.78, color: '#c0392b', accent: '#f5c26b',
+      attackName: '酒气反噬', quote: '「杯中乾坤大，壶里日月长——你的本金醉倒了吗？」',
+      mechanic: 'bounce', mechanicDesc: '受击反弹眩晕：队员次回合输出 -50%' },
+    { id: 'chip', sector: '芯片', name: '纳米暴君', title: '芯片魔王', sectorKey: '芯片',
+      baseHp: 12, dmgCoef: 1.10, atkCoef: 0.85, color: '#8b5cf6', accent: '#63e6be',
+      attackName: '制裁领域', quote: '「光刻机是我的权杖，你们都是待切割的晶圆！」',
+      mechanic: 'domain', mechanicDesc: '每3日召唤制裁领域：当周科技股承伤 +10%' },
+    { id: 'newenergy', sector: '新能源', name: '锂海狂潮', title: '新能源魔王', sectorKey: '新能源',
+      baseHp: 12.5, dmgCoef: 1.08, atkCoef: 0.82, color: '#27ae60', accent: '#f5c26b',
+      attackName: '锂价震荡', quote: '「锂价涨跌如潮汐，追高者的坟墓！」',
+      mechanic: 'lithium', mechanicDesc: '血量随锂价联动（虚拟事件：碳酸锂价格波动 ±5%）' },
+    { id: 'bank', sector: '银行', name: '金库巨兽', title: '银行魔王', sectorKey: '银行',
+      baseHp: 13.5, dmgCoef: 1.05, atkCoef: 0.70, color: '#2c3e50', accent: '#f5c26b',
+      attackName: '利差收割', quote: '「低息吸储高息放贷，韭菜的存款就是我的血量。」',
+      mechanic: 'vault', mechanicDesc: '利差护盾：防守阶段承伤 -10%' },
+    { id: 'broker', sector: '券商', name: '佣兵统帅', title: '券商魔王', sectorKey: '券商',
+      baseHp: 11.5, dmgCoef: 1.15, atkCoef: 0.88, color: '#e74c3c', accent: '#f5c26b',
+      attackName: '佣金吸血', quote: '「牛市我叫爸爸，熊市我叫你爸爸。」',
+      mechanic: 'commando', mechanicDesc: '佣金狂热：每笔交易额外收取 0.02% 军师费' },
+    { id: 'pharma', sector: '医药', name: '神农毒娘', title: '医药魔王', sectorKey: '医药',
+      baseHp: 11, dmgCoef: 1.06, atkCoef: 0.80, color: '#16a085', accent: '#f5c26b',
+      attackName: '集采毒雾', quote: '「带量采购一来，创新药变创新惨。」',
+      mechanic: 'poison', mechanicDesc: '集采毒雾：持仓医药股时每日额外战损 0.0010' },
+    { id: 'consumer', sector: '消费', name: '烟火霸主', title: '消费魔王', sectorKey: '消费',
+      baseHp: 12, dmgCoef: 1.09, atkCoef: 0.76, color: '#e67e22', accent: '#f5c26b',
+      attackName: '消费降级', quote: '「口红效应？不，是钱包效应！」',
+      mechanic: 'fire', mechanicDesc: '烟火光环：全队输出 +3%，承伤 +3%' },
+    { id: 'dividend', sector: '红利', name: '长青树王', title: '红利魔王', sectorKey: '红利',
+      baseHp: 13, dmgCoef: 1.04, atkCoef: 0.68, color: '#27ae60', accent: '#f5c26b',
+      attackName: '分红缠绕', quote: '「分红是我的年轮，缠住你就别想跑。」',
+      mechanic: 'evergreen', mechanicDesc: '长青缠绕：持有红利股的队员承伤 -8%，输出 -8%' },
+    { id: 'ai', sector: 'AI算力', name: '算力魔神', title: 'AI算力魔王', sectorKey: 'AI算力',
+      baseHp: 12.5, dmgCoef: 1.18, atkCoef: 0.92, color: '#e74c3c', accent: '#63e6be',
+      attackName: '算力湮灭', quote: '「GPU是我的心脏，你的显卡就是我的祭品！」',
+      mechanic: 'compute', mechanicDesc: '算力湮灭：暴击阈值提前至 1.0pp' },
+    { id: 'software', sector: '软件', name: '代码帝王', title: '软件魔王', sectorKey: '软件',
+      baseHp: 11.5, dmgCoef: 1.07, atkCoef: 0.79, color: '#3498db', accent: '#f5c26b',
+      attackName: 'Bug感染', quote: '「在我面前，你们的账户也会出现 Bug！」',
+      mechanic: 'code', mechanicDesc: 'Bug感染：持仓软件股时暴击率 +10%，承伤 +5%' },
+    { id: 'zhongte', sector: '中特估', name: '国资守护神', title: '中特估魔王', sectorKey: '中特估',
+      baseHp: 13.5, dmgCoef: 1.03, atkCoef: 0.72, color: '#7f8c8d', accent: '#f5c26b',
+      attackName: '国资铁幕', quote: '「国企的估值，由我守护——虽然它十年不变。」',
+      mechanic: 'state', mechanicDesc: '国资铁幕：承受暴击伤害 -30%' },
+    { id: 'finance', sector: '金融', name: '资本巨鳄', title: '金融魔王', sectorKey: '金融',
+      baseHp: 13, dmgCoef: 1.11, atkCoef: 0.84, color: '#8e44ad', accent: '#f5c26b',
+      attackName: '资本漩涡', quote: '「保险+信托+租赁，你逃不出我的资本闭环。」',
+      mechanic: 'capital', mechanicDesc: '资本漩涡：全队战损 +5%，输出 +5%' }
   ];
 
   // 招募时选择的职业模板（不再是固定人物）
@@ -239,11 +351,23 @@
     { id: 'diversified', name: '不把鸡蛋放一篮', desc: '单名队员同时持有 5 个以上板块' },
     { id: 'captain_win', name: '团长带队', desc: '任命队长并完成屠魔' },
     { id: 'talent_master', name: '专精满点', desc: '任意队员单项天赋升至满级' },
-    { id: 'level_max', name: '满级股神', desc: '任意队员升至 Lv.10' }
+    { id: 'level_max', name: '满级股神', desc: '任意队员升至 Lv.500' },
+    // ===== A6 成就墙扩充 =====
+    { id: 'trader_50', name: '千股斩', desc: '累计交易过 50 只不同股票' },
+    { id: 'appraiser_10', name: '鉴宝宗师', desc: '单周目鉴宝 S 级 ≥10 次' },
+    { id: 'dip_hunter', name: '抄底猎手', desc: 'RSI<30 买入且盈利 ≥5% 卖出 ×5 次' },
+    { id: 'wind_rider', name: '驭风者', desc: 'ADX>25 期间持仓收益为正 ×7 日' },
+    { id: 'four_bosses', name: '四面楚歌', desc: '同周目击败 4 种不同魔王' },
+    { id: 'iron_chicken', name: '铁公鸡', desc: '单周目手续费 <100 元通关' },
+    { id: 'level_100', name: '百战老兵', desc: '任意队员升至 Lv.100' },
+    { id: 'level_300', name: '三百年道行', desc: '任意队员升至 Lv.300' },
+    { id: 'rich_10m', name: '千万身家', desc: '花名册总资产突破 1000 万' },
+    { id: 'streak_7', name: '七连阳', desc: '单名队员连续 7 个交易日跑赢两魔王' }
   ];
 
   return {
     CONFIG, BOSSES, CLASSES, STOCKS, SECTORS, BOARD_LIMIT, BOARD_LABEL,
-    TACTICS, ACHIEVEMENTS, STANCES, FORMATIONS, TECHS, TALENTS, TITLES
+    TACTICS, ACHIEVEMENTS, STANCES, FORMATIONS, TECHS, TALENTS, TITLES,
+    WEEKLY_BOSS_POOL, DEFAULT_BOSSES, SECTOR_BOSSES
   };
 });

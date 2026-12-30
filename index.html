@@ -1,10 +1,13 @@
-<!doctype html>
+﻿<!doctype html>
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#2b1a10">
+  <link rel="manifest" href="./manifest.json">
+  <link rel="apple-touch-icon" href="./assets/portraits/bull.png">
   <title>打倒A股大魔王 · 真实A股团本</title>
-  <link rel="stylesheet" href="./css/style.css">
+  <link rel="stylesheet" href="./css/style.css?v=2.5">
 </head>
 <body>
   <div class="app">
@@ -24,6 +27,7 @@
         <span class="hud-chip" id="hud-mode">实时行情</span>
         <span class="hud-chip idx-chip" id="hud-idx-sse">上证 --</span>
         <span class="hud-chip idx-chip" id="hud-idx-star">科创50 --</span>
+        <span class="hud-chip idx-chip hidden" id="hud-idx-extra">--</span>
         <button class="btn btn-ghost btn-small" id="btn-portfolio">📊 组合总览</button>
         <button class="btn btn-ghost btn-small" id="btn-codex">📖 玩法与设定</button>
         <button class="btn btn-ghost btn-small" id="btn-new">🔄 新开周目</button>
@@ -41,14 +45,16 @@
           <span class="phase-badge" id="phase-badge">招募与编队</span>
         </div>
         <div id="boss-list" style="padding:12px"></div>
+        <div id="sector-boss-slot" style="padding:0 12px 12px"></div>
         <div id="news-slot" style="padding:0 12px 12px"></div>
-        <div id="guild-slot" style="padding:0 12px 12px"></div>
-        <div id="tactic-slot" style="padding:0 12px 12px"></div>
         <div style="padding:0 12px 12px;display:grid;gap:8px">
           <button class="btn btn-danger" id="btn-settle" data-act="settle">⚔️ 收盘结算 · 开打！</button>
           <div class="action-row" style="margin:0">
             <button class="btn btn-small" data-act="refresh">🔄 刷新行情</button>
             <button class="btn btn-small" data-act="toggle-mode">切换演示/实时</button>
+            <button class="btn btn-small" data-act="toggle-mute" id="btn-mute">🔊 音效</button>
+            <button class="btn btn-small" data-act="toggle-lang" id="btn-lang">🌐 EN</button>
+            <button class="btn btn-small" data-act="open-replay">⏳ 时光本</button>
           </div>
           <div class="muted" id="trade-date">行情加载中</div>
         </div>
@@ -60,6 +66,11 @@
           <span class="phase-badge">最多 4 人出战</span>
         </div>
         <div id="squad-slot" style="padding:12px"></div>
+        <div class="panel-subhead">🧭 公会作战室 <span class="muted" style="font-size:11px">阵型 · 计策 · 军师 · 侦察（结算时生效）</span></div>
+        <div id="guild-slot" style="padding:0 12px 12px"></div>
+        <div id="tactic-slot" style="padding:0 12px 12px"></div>
+        <div id="strategist-slot" style="padding:0 12px 12px"></div>
+        <div id="scout-slot" style="padding:0 12px 12px"></div>
       </section>
 
       <section class="panel panel-trade">
@@ -68,6 +79,9 @@
           <span class="muted">100股/手 · T+1 · 真实A股</span>
         </div>
         <div id="trade-slot" style="padding:12px"></div>
+        <div class="panel-subhead">📡 选股分析 <span class="muted" style="font-size:11px">鉴宝报告 · 战术雷达（点击股票池 🔍 按钮生成）</span></div>
+        <div id="appraise-slot" style="padding:0 12px 12px"></div>
+        <div id="radar-slot" style="padding:0 12px 12px"></div>
       </section>
     </main>
 
@@ -131,6 +145,16 @@
     </div>
   </div>
 
+  <div class="modal-mask hidden" id="hall-modal">
+    <div class="modal" style="max-width:620px">
+      <div class="modal-head">
+        <h2>📜 赛季名人堂</h2>
+        <button class="btn btn-small" data-act="close-hall">✕</button>
+      </div>
+      <div class="modal-body" id="hall-body"></div>
+    </div>
+  </div>
+
   <div class="modal-mask hidden" id="snapshot-modal">
     <div class="modal" style="max-width:560px">
       <div class="modal-head">
@@ -141,14 +165,45 @@
     </div>
   </div>
 
+  <div class="modal-mask hidden" id="replay-modal">
+    <div class="modal" style="max-width:680px">
+      <div class="modal-head">
+        <h2>⏳ 时光回放 · 独立迷你周目</h2>
+        <button class="btn btn-small" data-act="replay-close">✕</button>
+      </div>
+      <div class="modal-body" id="replay-body"></div>
+    </div>
+  </div>
+
+  <!-- 侦察兵扫描过场浮层 -->
+  <div class="scout-overlay hidden" id="scout-overlay">
+    <div class="scout-overlay-card">
+      <div class="scout-overlay-head">
+        <div id="scout-overlay-label">🔭 正在扫描…</div>
+        <button class="btn btn-small" data-act="scout-cancel">✕ 取消</button>
+      </div>
+      <div class="scout-overlay-bar"><span id="scout-overlay-bar"></span></div>
+      <div class="scout-overlay-foot">
+        <span class="muted" id="scout-overlay-stat">已分析 0 / 0 · 已发现 0 条矿脉</span>
+        <span class="scout-overlay-pct" id="scout-overlay-pct">0%</span>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
-  <script src="./js/data.js"></script>
-  <script src="./js/market.js"></script>
-  <script src="./js/engine.js"></script>
-  <script src="./js/portraits.js"></script>
-  <script src="./js/fx.js"></script>
-  <script src="./js/ui.js"></script>
-  <script src="./js/main.js"></script>
+  <script src="./js/data.js?v=2.5"></script>
+  <script src="./js/market.js?v=2.5"></script>
+  <script src="./js/indicators.js?v=2.5"></script>
+  <script src="./js/kline.js?v=2.5"></script>
+  <script src="./js/strategies.js?v=2.5"></script>
+  <script src="./js/share.js?v=2.5"></script>
+  <script src="./js/sfx.js?v=2.5"></script>
+  <script src="./js/i18n.js?v=2.5"></script>
+  <script src="./js/engine.js?v=2.5"></script>
+  <script src="./js/portraits.js?v=2.5"></script>
+  <script src="./js/fx.js?v=2.5"></script>
+  <script src="./js/ui.js?v=2.5"></script>
+  <script src="./js/main.js?v=2.5"></script>
 </body>
 </html>

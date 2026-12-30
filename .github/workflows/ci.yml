@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: Syntax check JS
+        run: |
+          node --check js/data.js
+          node --check js/market.js
+          node --check js/indicators.js
+          node --check js/kline.js
+          node --check js/engine.js
+          node --check js/ui.js
+          node --check js/main.js
+          node --check js/portraits.js
+          node --check js/fx.js
+      - name: Compile Python
+        run: python -m py_compile server.py jin10_mcp.py
+      - name: Unit tests
+        run: |
+          node tests/engine.test.js
+          node tests/indicators.test.js
+      - name: Secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITLEAKS_ENABLE_COMMENTS: "false"

@@ -125,9 +125,57 @@
     }
   }
 
+  // K 线内存缓存：code -> {ts, klines}，10 分钟过期
+  const HISTORY_CACHE = new Map();
+  const HISTORY_TTL = 10 * 60 * 1000;
+
   async function fetchHistory(code, limit) {
     if (mode === 'demo') return { code, klines: [] };
-    return request('/history?code=' + encodeURIComponent(code) + '&limit=' + (limit || 60));
+    const key = code + '|' + (limit || 60);
+    const hit = HISTORY_CACHE.get(key);
+    if (hit && Date.now() - hit.ts < HISTORY_TTL) return { code, klines: hit.klines };
+    const data = await request('/history?code=' + encodeURIComponent(code) + '&limit=' + (limit || 60));
+    const klines = (data && data.klines) || [];
+    HISTORY_CACHE.set(key, { ts: Date.now(), klines });
+    return { code, klines };
+  }
+
+  // 供 K 线图/鉴宝/策略卡复用：返回 klines 数组（升序），失败返回 []
+  async function fetchKlines(code, limit) {
+    try {
+      const r = await fetchHistory(code, limit || 60);
+      return r.klines || [];
+    } catch (e) { return []; }
+  }
+
+  // 六指标战术面板（/api/indicators）：服务端算好返回 latest + 简版序列
+  const IND_CACHE = new Map();
+  const IND_TTL = 10 * 60 * 1000;
+  async function fetchIndicators(code, limit) {
+    if (mode === 'demo') return null;
+    const key = code + '|' + (limit || 120);
+    const hit = IND_CACHE.get(key);
+    if (hit && Date.now() - hit.ts < IND_TTL) return hit.data;
+    try {
+      const data = await request('/indicators?code=' + encodeURIComponent(code) + '&limit=' + (limit || 120));
+      IND_CACHE.set(key, { ts: Date.now(), data });
+      return data;
+    } catch (e) { return null; }
+  }
+
+  // 前端降级：服务端不可用时用本地 js/indicators.js 对 K 线现算（demo/弱网兜底）
+  async function fetchIndicatorsLocal(code, limit) {
+    const klines = await fetchKlines(code, limit || 120);
+    if (!klines.length || !root.TA) return null;
+    try {
+      const sum = root.TA.tacticalSummary(klines);
+      return { code, latest: { close: sum.raw.close, rsi: sum.rsi, adx: sum.adx,
+        atrPct: sum.atrPct, volRatio: sum.volRatio, bollPos: sum.bollPos,
+        macdDIF: sum.raw.macd.dif, macdDEA: sum.raw.macd.dea,
+        macdCross: sum.macdCross, ma5: sum.raw.ma5, ma20: sum.raw.ma20,
+        bollMid: sum.raw.boll.mid, bollUpper: sum.raw.boll.upper, bollLower: sum.raw.boll.lower },
+        grade: root.TA.gradeOf(sum), summary: sum, local: true };
+    } catch (e) { return null; }
   }
 
   async function fetchQuotes(codes) {
@@ -142,6 +190,28 @@
     return request('/search?q=' + encodeURIComponent(q || ''));
   }
 
+  // v2.1 股票池扩容：沪深300成分股名单（code/name/market/board），磁盘缓存每日更新
+  async function fetchUniverse() {
+    if (mode === 'demo') return { items: [] };
+    try {
+      const data = await request('/universe');
+      return { items: (data && data.items) || [] };
+    } catch (e) {
+      return { items: [], error: e.message };
+    }
+  }
+
+  // v2.1 侦察兵扫描范围：任意指数成分股名单（hs300/zz500/kc100/kc50/sh50）
+  async function fetchConstituents(indexKey) {
+    if (mode === 'demo') return { items: [] };
+    try {
+      const data = await request('/constituents?index=' + encodeURIComponent(indexKey || 'hs300'));
+      return { items: (data && data.items) || [], name: data && data.name };
+    } catch (e) {
+      return { items: [], error: e.message };
+    }
+  }
+
   async function health() {
     if (mode === 'demo') return { ok: true, source: 'demo' };
     return request('/health');
@@ -152,6 +222,7 @@
     setMode: m => { mode = (m === 'demo') ? 'demo' : 'live'; return mode; },
     getBase: () => baseUrl,
     setBase: u => { baseUrl = String(u || C.proxyBase).trim(); return baseUrl; },
-    fetchSnapshot, fetchHistory, fetchQuotes, searchStocks, health, generateDemoSnapshot
+    fetchSnapshot, fetchHistory, fetchKlines, fetchIndicators, fetchIndicatorsLocal,
+    fetchQuotes, searchStocks, fetchUniverse, fetchConstituents, health, generateDemoSnapshot
   };
 });
