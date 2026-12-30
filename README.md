@@ -28,7 +28,7 @@
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/roster-v2.2.1.png" alt="队员花名册"/></td>
+<td width="50%"><img src="docs/screenshots/roster-v2.2.1.png?v=2" alt="队员花名册"/></td>
 <td width="50%"><img src="docs/screenshots/topbar-v2.2.1.png" alt="实时指数顶栏"/></td>
 </tr>
 <tr>
@@ -41,7 +41,7 @@
 
 **全局视野** —— 三栏作战指挥台：魔王战线 / 花名册与公会作战室 / 交易台与选股分析，一目了然
 
-<img src="docs/screenshots/overview-v2.2.1.png" width="820" alt="游戏全景"/>
+<img src="docs/screenshots/overview-v2.2.1.png?v=2" width="820" alt="游戏全景"/>
 
 </div>
 
