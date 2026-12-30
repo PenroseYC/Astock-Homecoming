@@ -12,8 +12,8 @@
 
 ```bash
 # 1. 克隆仓库
-git clone https://github.com/<your-name>/battlestock.git
-cd battlestock
+git clone https://github.com/PenroseYC/Astock-Homecoming.git
+cd Astock-Homecoming
 
 # 2. 启动本地服务（同时托管静态页面与 /api/*）
 python server.py        # Windows: start.bat
