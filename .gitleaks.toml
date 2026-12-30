@@ -1,0 +1,14 @@
+# gitleaks 配置：在默认规则基础上，仅豁免 localStorage 键名常量的误报。
+# js/engine.js 里的 `const RUN_KEY = 'battlestock_v2_run'` 是本地存储键名，
+# 不是密钥，但会被 generic-api-key 规则按变量名 `*_KEY` 命中。
+# 这里只放行这两个键名字符串，其它规则与扫描范围保持不变。
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "battlestock localStorage 键名常量不是密钥"
+targetRules = ["generic-api-key"]
+regexTarget = "secret"
+regexes = [
+  '''battlestock_v2_(run|meta)''',
+]
