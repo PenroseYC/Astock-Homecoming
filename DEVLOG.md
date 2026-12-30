@@ -339,4 +339,4 @@
 
 **纯净版**：另存 `F:\perject mass\battlestock-2026-12-30-v2.2.1`（无 .git/.out/data/缓存/密钥），并压缩为 `battlestock-2026-12-30-v2.2.1.zip`；解压后 `python server.py` 即可运行，快讯需自配 `config.local.json`。
 
-**GitHub**：推送当前仓库到 `PenroseYC/Astock-Homecoming`（main），更新 README（v2.2.1 亮点、新规则、架构/自检/数据声明、修正 CI 徽章地址）；发布 Release `v2.2.1` 并附纯净版 zip 与 `docs/releases/v2.2.1.md` 更新说明。P2/P3 未完成项留待下次迭代（见 PLAN.md 第五节 B/C）。
+**GitHub**：推送当前仓库到 `PenroseYC/Astock-Homecoming`（main，commit `916bb30`），更新 README（v2.2.1 亮点、新规则、架构/自检/数据声明、修正 CI 徽章地址）；发布 Release `v2.2.1`（https://github.com/PenroseYC/Astock-Homecoming/releases/tag/v2.2.1 ）并附纯净版 zip（`battlestock-2026-12-30-v2.2.1.zip`）与 `docs/releases/v2.2.1.md` 更新说明；`.out/` 测试临时件已取消跟踪并加入 `.gitignore`。P2/P3 未完成项留待下次迭代（见 PLAN.md 第五节 B/C）。
