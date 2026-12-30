@@ -24,6 +24,102 @@
   let marketSearch = null;      // {q, loading, items, error, demo}
   let tradeSearchTimer = null;  // 输入防抖：避免每个按键/拼音组字都重绘面板
   let imeComposing = false;     // 中文输入法组字期间禁止重绘，否则 IME 会被掐断
+  let pendingRenderState = null; // 组字期间暂存待渲染状态，结束后补渲染
+  let lastMarketSig = null;      // 上次行情签名：仅在价格真正变化时触发反应动画
+
+  // ===== 行情反应系统：涨跌分档动画 + 台词气泡 =====
+  const QUIPS = {
+    member: {
+      up1: ['小赚，稳住节奏～', '红了红了！', '今天有肉吃 🍖', '这波稳了'],
+      up2: ['起飞！✈️', '这波操作可以！', '账户在发光 ✨', '按捺不住了！'],
+      up3: ['封神之战！🔥', '涨停预定！！', '魔王看了都沉默 💥', '全仓就是爽！'],
+      down1: ['微跌，问题不大…', '就当交学费', '小幅回调而已', '心平气和…'],
+      down2: ['有点疼…🩹', '止损纪律呢？！', '扛住啊兄弟！', '魔王太狠了'],
+      down3: ['魔王饶命！🩸', '别清盘别清盘！', '这就是A股吗…😭', '我要回本！']
+    },
+    boss: {
+      hurt1: ['哼，有点意思。', '皮痒了？', '就这点本事？'],
+      hurt2: ['护盾在颤动！！', '可恶的散户…', '住手！'],
+      hurt3: ['不可能！！我的K线！！', '护盾要碎了！！💥', '这是何等妖孽！！'],
+      smug1: ['韭菜们，营业时间到了。', '今天行情听我的。', '均值回归，懂？'],
+      smug2: ['绝望了吗？哈哈哈！', '跌了才好收割 🩸', '跪下吧！'],
+      smug3: ['统统清盘！！☠️', 'K线黑山容不下反抗者！', '这就是绝望的滋味！']
+    }
+  };
+  function pick(arr) { return arr[Math.floor(Math.random() * arr.length)]; }
+  function pickTier(v) {
+    return v >= 5 ? 3 : v >= 3 ? 2 : v >= 1 ? 1 : v <= -5 ? -3 : v <= -3 ? -2 : v <= -1 ? -1 : 0;
+  }
+  function memberDayChgPct(state, m) {
+    const base = (m.prevAccountNav || 1) * C.capitalPerMember;
+    return base ? (E.accountValue(state, m) / base - 1) * 100 : 0;
+  }
+  function marketSig(state) {
+    const snap = state.snapshot;
+    if (!snap) return null;
+    const parts = [snap.tradeDate];
+    for (const k of ['sse', 'star']) {
+      const i = snap.indices && snap.indices[k];
+      parts.push(k + ':' + (i ? i.chgPct : '-'));
+    }
+    const codes = Object.keys(snap.stocks || {}).sort();
+    for (const c of codes) parts.push(c + ':' + snap.stocks[c].price);
+    return parts.join('|');
+  }
+  function showBubble(host, text, chg) {
+    if (!host || !text) return;
+    const b = document.createElement('div');
+    b.className = 'speech-bubble ' + (chg >= 0 ? 'good' : 'bad');
+    b.textContent = text;
+    host.appendChild(b);
+    setTimeout(() => b.classList.add('hide'), 2600);
+    setTimeout(() => b.remove(), 3100);
+  }
+  function injectFX(el, kind, durMs) {
+    const html = root.GameFX ? root.GameFX.overlay(kind) : '';
+    if (!html) return;
+    el.insertAdjacentHTML('beforeend', html);
+    setTimeout(() => { el.querySelectorAll('.fx-layer').forEach(x => x.remove()); }, durMs || 3400);
+  }
+  const REACT_CLASSES = ['react-up1', 'react-up2', 'react-up3', 'react-down1', 'react-down2', 'react-down3',
+    'react-hurt1', 'react-hurt2', 'react-hurt3', 'react-smug1', 'react-smug2', 'react-smug3'];
+  function triggerReactions(state) {
+    const snap = state.snapshot;
+    if (!snap) return;
+    // 队员：按当日盈亏（相对上一结算净值）分档反应
+    for (const m of state.members) {
+      if (m.status !== 'active') continue;
+      const chg = memberDayChgPct(state, m);
+      const tier = pickTier(chg);
+      if (!tier) continue;
+      const dir = tier > 0 ? 'up' : 'down';
+      const lvl = Math.abs(tier);
+      document.querySelectorAll('.avatar[data-member="' + m.id + '"]').forEach(av => {
+        av.classList.remove(...REACT_CLASSES);
+        void av.offsetWidth; // 强制重排以重启动画
+        av.classList.add('react-' + dir + lvl);
+        injectFX(av, dir + lvl, 3400);
+        showBubble(av.closest('.hero-slot') || av.closest('.hero-detail-head') || av.parentElement,
+          pick(QUIPS.member[dir + lvl]), chg);
+      });
+    }
+    // 魔王：按对应指数涨跌反应（涨=被打→痛苦，跌=收割→得意）
+    for (const b of D.BOSSES) {
+      const idx = snap.indices && snap.indices[b.id];
+      if (!idx || !idx.chgPct) continue;
+      const tier = pickTier(idx.chgPct);
+      if (!tier) continue;
+      const kind = idx.chgPct > 0 ? 'hurt' : 'smug';
+      const lvl = Math.abs(tier);
+      document.querySelectorAll('.boss-portrait[data-boss="' + b.id + '"]').forEach(p => {
+        p.classList.remove(...REACT_CLASSES);
+        void p.offsetWidth;
+        p.classList.add('react-' + kind + lvl);
+        injectFX(p, kind + lvl, 3400);
+        showBubble(p.closest('.boss-card'), pick(QUIPS.boss[kind + lvl]), idx.chgPct);
+      });
+    }
+  }
 
   function esc(s) {
     return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({
@@ -154,7 +250,7 @@
       return `<div class="boss-card ${dead ? 'dead' : ''}">
         ${dead ? '<div class="bench-mark">已击破</div>' : ''}
         <div class="boss-top">
-          <div class="boss-portrait">${portrait('boss', b.id, bossSVG(b.id))}</div>
+          <div class="boss-portrait" data-boss="${b.id}">${portrait('boss', b.id, bossSVG(b.id))}</div>
           <div class="boss-info">
             <h3>${esc(b.name)}</h3>
             <div class="boss-title">${esc(b.title)} · ${esc(b.indexCode)}</div>
@@ -606,14 +702,14 @@
       const winRate = m.daysFought ? Math.round((m.wins || 0) / m.daysFought * 100) : 0;
       return `<div class="hero-slot ${selected ? 'selected' : ''} ${dead ? 'ko' : ''}" data-act="select-member" data-id="${m.id}">
         <div class="hero-top">
-          <div class="avatar">${portrait('class', m.classId, avatarSVG(m.classId, m.avatarIdx), m.avatarIdx)}</div>
+          <div class="avatar" data-member="${m.id}">${portrait('class', m.classId, avatarSVG(m.classId, m.avatarIdx), m.avatarIdx)}</div>
           <div style="flex:1;min-width:0">
             <div class="hero-name">${esc(m.name)}
               <span class="tag ${dead ? 'bad' : m.active ? 'good' : ''}">${dead ? '已清盘' : m.active ? '出战' : '候补'}</span>
               ${isCaptain ? '<span class="tag gold">👑 队长</span>' : ''}
               <button class="icon-btn" data-act="open-rename" data-id="${m.id}" title="重命名队员">✏️</button>
             </div>
-            <div class="hero-job">Lv.${lv} ${E.titleOf(m)} · ${cls.icon} ${esc(cls.name)}</div>
+            <div class="hero-job">Lv.${lv} <span class="title-tag t${E.titleOf(m).tier}">${E.titleOf(m).icon} ${esc(E.titleOf(m).name)}</span> · ${cls.icon} ${esc(cls.name)}</div>
             <div class="hero-job">${st.icon} ${esc(st.name)} · ${esc(cls.passiveName)}</div>
           </div>
         </div>
@@ -670,7 +766,7 @@
     const posList = E.positionsOf(m);
 
     const head = `<div class="hero-detail-head">
-      <div class="avatar">${portrait('class', m.classId, avatarSVG(m.classId, m.avatarIdx), m.avatarIdx)}</div>
+      <div class="avatar" data-member="${m.id}">${portrait('class', m.classId, avatarSVG(m.classId, m.avatarIdx), m.avatarIdx)}</div>
       <div style="flex:1">
         <div class="hero-name" style="font-size:16px">${esc(m.name)} <span class="muted">${cls.icon} ${esc(cls.name)}</span></div>
         <div class="muted">${esc(cls.passiveDesc)}</div>
@@ -881,7 +977,7 @@
       <div class="codex-section"><h3>四、队员养成与组合机制</h3>
         <ul>
           <li><b>重命名</b>：点队员卡右上角 ✏️ 随时改代号，历史战报与交易流水同步改名，持仓/等级/净值不变。</li>
-          <li><b>等级与称号</b>：结算获得经验（出战 10、全胜 +8、暴击 +5），每级输出 +2%、战损 -1%；随等级与战力晋升「见习韭菜 → 传说股神」。</li>
+          <li><b>等级与称号</b>：等级上限 500 级；结算获得经验（出战保底 10、全胜 +8、暴击 +5）。成长收益递减：前 50 级快速成长，之后渐缓趋近输出 +30% / 战损 -15% 封顶；每 5 级 1 天赋点（满级 100 点）；每 20 级晋升一个称号，从「见习韭菜」一路到「传说股神」，共 26 阶。</li>
           <li><b>战斗姿态</b>：队员交易台切换「满仓突击 / 攻守均衡 / 风控守势」，分别对应进攻、均衡与回撤控制。</li>
           <li><b>阵型与羁绊</b>：均衡阵 / 锋矢阵（前 2 位主攻）/ 铁桶阵；同职业 +8% 输出、三职业以上战损 -8%、满编 +5% 输出与 +1 声望、同板块跨队员共振 +5%。</li>
           <li><b>套装与热点</b>：单人持有同板块 ≥2 只 2 件套（+5% 输出）、≥3 只 3 件套（+8% 输出 / -5% 战损）；金十快讯识别的热点板块命中持仓时输出 +6%，点快讯里的 🔥 板块标签可直接筛选股票池。</li>
@@ -912,7 +1008,30 @@
       </div>`;
   }
 
+  // 正在输入的表单元素：重绘会打断输入/选择，需要跳过或恢复焦点
+  function activeInputGuard() {
+    const a = document.activeElement;
+    if (!a) return null;
+    const tag = (a.tagName || '').toUpperCase();
+    const inTradeSearch = a.id === 'stock-keyword';
+    // 输入法组字中：任何重绘都会掐断 IME，无条件冻结
+    if (a.isContentEditable || imeComposing || (inTradeSearch && pendingRenderState)) {
+      return { el: a, freeze: true };
+    }
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+      return { el: a, freeze: false, inTradeSearch };
+    }
+    return null;
+  }
+
   function render(state) {
+    // 焦点保护：正在输入文字/代码时跳过本轮重绘（行情轮询的更新下轮补上）；
+    // IME 组字期间则完全冻结并暂存状态，compositionend 后补渲染。
+    const guard = activeInputGuard();
+    if (guard && guard.freeze) { pendingRenderState = state; return; }
+    if (guard && !guard.inTradeSearch) return;
+    const hadFocus = guard && guard.inTradeSearch ? guard.el : null;
+    const pos = hadFocus ? hadFocus.selectionStart : null;
     const totalAssets = state.members.reduce((s, m) => s + E.accountValue(state, m), 0);
     document.getElementById('hud-day').textContent = `已结算 ${state.settledCount} / ${C.maxDays} 交易日`;
     document.getElementById('hud-capital').textContent = '花名册资产 ' + money(totalAssets);
@@ -949,6 +1068,17 @@
     document.getElementById('trade-date').textContent = state.snapshot
       ? (state.snapshot.tradeDate + ' · ' + state.snapshot.status.session)
       : '行情加载中';
+
+    // 搜索框重绘后归还焦点与光标，保证连续输入不被打断
+    if (hadFocus) {
+      const box = document.getElementById('stock-keyword');
+      if (box) { box.focus(); box.setSelectionRange(pos, pos); }
+    }
+
+    // 行情反应动画：只在价格签名变化时触发（避免首次加载/无变化时刷屏）
+    const sig = marketSig(state);
+    if (sig && lastMarketSig && sig !== lastMarketSig) triggerReactions(state);
+    if (sig) lastMarketSig = sig;
   }
 
   function bindEvents() {
@@ -1235,6 +1365,8 @@
     document.addEventListener('compositionend', () => {
       imeComposing = false;
       scheduleTradeSearch();
+      // 组字期间轮询攒下的待渲染状态在这里补上
+      if (pendingRenderState) { const st = pendingRenderState; pendingRenderState = null; render(st); }
     });
     document.addEventListener('change', ev => {
       const state = ctx.getState();

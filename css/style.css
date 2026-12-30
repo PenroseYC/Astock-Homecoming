@@ -211,6 +211,106 @@ body {
 .portrait-wrap { display: block; width: 100%; height: 100%; }
 .portrait-img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .portrait-fallback { display: none; width: 100%; height: 100%; }
+
+/* ===== 行情反应动画系统 ===== */
+.avatar, .boss-portrait { position: relative; }
+@keyframes react-up-bounce {
+  0%,100% { transform: translateY(0) scale(1); }
+  20% { transform: translateY(-10px) scale(1.06) rotate(-2deg); }
+  45% { transform: translateY(0) scale(1.03); }
+  65% { transform: translateY(-6px) scale(1.05) rotate(2deg); }
+}
+@keyframes react-down-shake {
+  0%,100% { transform: translateX(0) rotate(0); }
+  15% { transform: translateX(-5px) rotate(-3deg); }
+  35% { transform: translateX(4px) rotate(2deg); }
+  55% { transform: translateX(-3px) rotate(-2deg); }
+  75% { transform: translateX(2px) rotate(1deg); }
+}
+@keyframes react-glow-green {
+  0%,100% { box-shadow: 0 0 0 rgba(47,168,106,0); }
+  30% { box-shadow: 0 0 22px 6px rgba(47,168,106,.65); }
+  60% { box-shadow: 0 0 14px 3px rgba(47,168,106,.4); }
+}
+@keyframes react-glow-red {
+  0%,100% { box-shadow: 0 0 0 rgba(217,74,61,0); }
+  30% { box-shadow: 0 0 22px 6px rgba(217,74,61,.65); }
+  60% { box-shadow: 0 0 14px 3px rgba(217,74,61,.4); }
+}
+@keyframes react-glow-gold {
+  0%,100% { box-shadow: 0 0 0 rgba(242,182,61,0); transform: scale(1); }
+  25% { box-shadow: 0 0 30px 10px rgba(242,182,61,.8); transform: scale(1.1); }
+  55% { box-shadow: 0 0 18px 6px rgba(242,182,61,.5); transform: scale(1.05); }
+}
+@keyframes react-glow-purple {
+  0%,100% { box-shadow: 0 0 0 rgba(124,77,214,0); transform: scale(1); }
+  25% { box-shadow: 0 0 30px 10px rgba(124,77,214,.8); transform: scale(1.08); }
+  55% { box-shadow: 0 0 16px 5px rgba(124,77,214,.5); transform: scale(1.04); }
+}
+@keyframes react-quake {
+  0%,100% { transform: translate(0,0) scale(1); }
+  10% { transform: translate(-6px,3px) scale(1.04) rotate(-2deg); }
+  25% { transform: translate(5px,-4px) scale(1.05) rotate(2deg); }
+  40% { transform: translate(-5px,2px) scale(1.04); }
+  55% { transform: translate(4px,-2px) scale(1.03) rotate(-1deg); }
+  70% { transform: translate(-3px,1px) scale(1.02); }
+}
+.avatar.react-up1 { animation: react-up-bounce .9s ease, react-glow-green 1.8s ease; }
+.avatar.react-up2 { animation: react-up-bounce 1.2s ease, react-glow-green 2.2s ease; border-color: #2fa86a !important; }
+.avatar.react-up3 { animation: react-up-bounce 1.5s ease, react-glow-gold 2.4s ease; border-color: #f2b63d !important; box-shadow: 0 0 18px rgba(242,182,61,.55); }
+.avatar.react-down1 { animation: react-down-shake .9s ease, react-glow-red 1.8s ease; }
+.avatar.react-down2 { animation: react-down-shake 1.2s ease, react-glow-red 2.2s ease; border-color: #c0392b !important; }
+.avatar.react-down3 { animation: react-quake 1.6s ease, react-glow-red 2.6s ease; border-color: #8b2419 !important; filter: saturate(.7); }
+.boss-portrait.react-hurt1 { animation: react-down-shake .9s ease, react-glow-green 1.6s ease; }
+.boss-portrait.react-hurt2 { animation: react-down-shake 1.2s ease, react-glow-green 2s ease; }
+.boss-portrait.react-hurt3 { animation: react-quake 1.6s ease, react-glow-gold 2.4s ease; border-color: #f2b63d !important; }
+.boss-portrait.react-smug1 { animation: react-glow-purple 1.8s ease; }
+.boss-portrait.react-smug2 { animation: react-glow-purple 2.2s ease; border-color: #7c4dd6 !important; }
+.boss-portrait.react-smug3 { animation: react-quake 1.6s ease, react-glow-purple 2.6s ease; border-color: #7c4dd6 !important; box-shadow: 0 0 22px rgba(124,77,214,.7); }
+
+/* 台词气泡 */
+.speech-bubble {
+  position: absolute; left: 50%; top: -14px; transform: translateX(-50%);
+  z-index: 12; max-width: 240px; padding: 5px 11px;
+  background: #fffdf4; border: 2.5px solid var(--ink); border-radius: 12px;
+  font-size: 12px; font-weight: 900; color: var(--ink); white-space: nowrap;
+  box-shadow: 0 3px 0 rgba(43,26,16,.3); pointer-events: none;
+  animation: bubble-pop .25s cubic-bezier(.34,1.56,.64,1);
+  transition: opacity .4s ease;
+}
+.speech-bubble::after {
+  content: ''; position: absolute; left: 50%; bottom: -7px; transform: translateX(-50%);
+  width: 12px; height: 12px; background: inherit;
+  border-right: 2.5px solid var(--ink); border-bottom: 2.5px solid var(--ink);
+  transform: translateX(-50%) rotate(45deg);
+}
+.speech-bubble.good { border-color: #177a4b; color: #177a4b; }
+.speech-bubble.bad { border-color: #c0392b; color: #c0392b; }
+.speech-bubble.hide { opacity: 0; }
+@keyframes bubble-pop {
+  0% { transform: translateX(-50%) scale(.4); opacity: 0; }
+  100% { transform: translateX(-50%) scale(1); opacity: 1; }
+}
+.hero-slot, .boss-card, .hero-detail-head { position: relative; }
+
+/* 称号 tier 分色（0 青铜 1 白银 2 黄金 3 铂金 4 钻石 5 星耀 6 王者 7 传说） */
+.title-tag { font-weight: 900; padding: 1px 6px; border-radius: 6px; border: 1.5px solid currentColor; }
+.title-tag.t0 { color: #8a6c4c; background: #f2e8d9; }
+.title-tag.t1 { color: #6e7b8a; background: #eef2f6; }
+.title-tag.t2 { color: #9a6c00; background: #ffeec2; }
+.title-tag.t3 { color: #2c7a8a; background: #dff3f7; }
+.title-tag.t4 { color: #4a5ad6; background: #e6e9ff; }
+.title-tag.t5 { color: #7c4dd6; background: #f0e6ff; }
+.title-tag.t6 { color: #b04a12; background: #ffe3d0; }
+.title-tag.t7 { color: #a02020; background: linear-gradient(90deg, #fff3c2, #ffe08a); box-shadow: 0 0 6px rgba(242,182,61,.6); }
+
+/* 可选 PNG 特效叠层（assets/fx/，缺失时由 JS 跳过） */
+.fx-layer { position: absolute; inset: -30%; width: 160%; height: 160%; pointer-events: none; z-index: 11; object-fit: contain; }
+.fx-layer.anim { animation: fx-pulse 1.6s ease-in-out infinite alternate; }
+@keyframes fx-pulse {
+  0% { opacity: .55; transform: scale(.92); }
+  100% { opacity: 1; transform: scale(1.08); }
+}
 .hero-name { font-size: 14px; font-weight: 900; }
 .hero-job { font-size: 10px; color: var(--ink-soft); font-weight: 700; }
 .hero-money { font-size: 12px; font-weight: 800; margin-top: 6px; display: flex; justify-content: space-between; }

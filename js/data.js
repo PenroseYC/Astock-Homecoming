@@ -23,8 +23,11 @@
     initialRenown: 60,
     bossHpGrowthPerChapter: 0.16,
     reviveNav: 0.8500,           // 休整后重新募资的起点净值
-    maxLevel: 10,
+    maxLevel: 500,               // 等级上限 500（娱乐向长线养成）
     xpBase: 25,                  // 升到下一级所需经验 = 当前等级 × xpBase
+    xpDailyBase: 10,             // 每日结算保底经验（娱乐向：出战即得，不依赖战胜）
+    xpCurveSoftCap: 50,          // 经验曲线软上限等级：超过后每级所需经验固定为 xpBase × xpCurveSoftCap，防止后期 25 万 XP 一级
+    talentEveryLevels: 5,        // 每 5 级获得 1 点队员天赋（配合 500 级：满级 100 点）
     captainDmgBonus: 0.10,       // 队长输出加成
     hotSectorBonus: 0.06,        // 持有快讯热点板块的输出加成
     techMaxLevel: 3,
@@ -63,13 +66,35 @@
     { id: 'fee', name: '交易天赋', icon: '💹', desc: '每级该队员佣金 -8%（印花税不减）', perLevel: 0.08 }
   ];
 
-  // 称号随等级或战斗力突破晋升（满足任一条件即可）
+  // 称号阶梯：每 20 级一个称号，色彩从青涩到传说（engine 按 minLevel 取最高一档）
+  // tier 用于 UI 分色：0 青铜 1 白银 2 黄金 3 铂金 4 钻石 5 星耀 6 王者 7 传说
   const TITLES = [
-    { minLevel: 1, minPower: 0, name: '见习韭菜' },
-    { minLevel: 2, minPower: 1.02, name: '白银散户' },
-    { minLevel: 4, minPower: 1.10, name: '金装老炮' },
-    { minLevel: 6, minPower: 1.22, name: '钻石游资' },
-    { minLevel: 8, minPower: 1.40, name: '传说股神' }
+    { minLevel: 1, name: '见习韭菜', icon: '🌱', tier: 0, quote: '每天进步一点点' },
+    { minLevel: 20, name: '白银散户', icon: '🥈', tier: 1, quote: '开始摸到门道了' },
+    { minLevel: 40, name: '黄金股民', icon: '🥇', tier: 2, quote: '红色账户常客' },
+    { minLevel: 60, name: '铂金猎手', icon: '🛡️', tier: 3, quote: '追涨杀跌皆有意' },
+    { minLevel: 80, name: '钻石大户', icon: '💎', tier: 4, quote: '营业部VIP了' },
+    { minLevel: 100, name: '星耀操盘手', icon: '🌟', tier: 5, quote: 'K线即人生' },
+    { minLevel: 120, name: '王者游资', icon: '👑', tier: 6, quote: '一将功成万骨枯' },
+    { minLevel: 140, name: '龙虎榜常客', icon: '🐉', tier: 6, quote: '上榜如回家' },
+    { minLevel: 160, name: '北冥庄主', icon: '🐋', tier: 6, quote: '吸纳百川资金' },
+    { minLevel: 180, name: '巴菲特门徒', icon: '📜', tier: 5, quote: '别人贪婪我恐惧' },
+    { minLevel: 200, name: 'K线剑仙', icon: '⚔️', tier: 7, quote: '一根阳线斩妖魔' },
+    { minLevel: 220, name: '缠中说禅', icon: '🧘', tier: 6, quote: '走势终完美' },
+    { minLevel: 240, name: '量化宗师', icon: '🤖', tier: 6, quote: '因子在手天下我有' },
+    { minLevel: 260, name: '波段舞王', icon: '🕺', tier: 5, quote: '高抛低吸永动机' },
+    { minLevel: 280, name: '打板圣手', icon: '🥊', tier: 6, quote: '涨停板上睡觉' },
+    { minLevel: 300, name: '价值股仙', icon: '🏮', tier: 7, quote: '时间的朋友' },
+    { minLevel: 320, name: '题材预言家', icon: '🔮', tier: 6, quote: '热点未动我先动' },
+    { minLevel: 340, name: '宏观先知', icon: '🌐', tier: 6, quote: '降息加息皆算准' },
+    { minLevel: 360, name: '杠杆之王', icon: '⚙️', tier: 6, quote: '两融余额看我脸色' },
+    { minLevel: 380, name: '雪坡滚球者', icon: '⛄', tier: 5, quote: '长坡厚雪慢慢滚' },
+    { minLevel: 400, name: '百年老妖', icon: '🦊', tier: 7, quote: '穿越牛熊不改色' },
+    { minLevel: 420, name: '国家队编外', icon: '🏛️', tier: 6, quote: '稳预期有我一票' },
+    { minLevel: 440, name: 'K线黑山岛主', icon: '🌋', tier: 7, quote: '魔王见我绕道走' },
+    { minLevel: 460, name: 'A股修罗', icon: '🗿', tier: 7, quote: '三千点里修成正果' },
+    { minLevel: 480, name: '半神股尊', icon: '⚡', tier: 7, quote: '只差一步登神' },
+    { minLevel: 500, name: '传说股神', icon: '🔆', tier: 7, quote: '回本之家万古流芳' }
   ];
 
   // 血量以「万战斗力点」计量：100万本金 × 1个百分点超额 = 1 万战斗力点

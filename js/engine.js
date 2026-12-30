@@ -62,14 +62,17 @@
     return t.baseCost + t.stepCost * currentLevel;
   }
   function titleOf(member) {
-    let out = D.TITLES[0].name;
+    let out = D.TITLES[0];
     for (const t of D.TITLES) {
-      // 等级达标或战力突破均可晋升称号，避免高等级低净值永远卡在见习
-      if ((member.level || 1) >= t.minLevel || (member.powerNav || 0) >= t.minPower) out = t.name;
+      if ((member.level || 1) >= t.minLevel) out = t;
     }
     return out;
   }
-  function xpNeeded(level) { return level * C.xpBase; }
+  function xpNeeded(level) {
+    // 前 xpCurveSoftCap 级线性递增，之后固定在软上限值，避免 500 级出现 12500 XP 一级的天文数字
+    const capped = Math.min(level, C.xpCurveSoftCap || 50);
+    return capped * C.xpBase;
+  }
   function grantXp(member, amount) {
     member.xp = (member.xp || 0) + amount;
     let up = 0;
@@ -616,9 +619,13 @@
       const stance = stanceById(m.stance);
       const lv = m.level || 1;
       const tl = m.talents || {};
-      let dmg = teamDmgMul * stance.dmgMul * (1 + (lv - 1) * 0.02)
+      // 500 级长线成长：收益递减——前 50 级快速成长，之后渐缓趋近 +30% 上限
+      // 输出系数：1 + 0.3 × (1 - 1/(1+lv/50))；Lv.1≈1.6%、Lv.50≈15%、Lv.150≈22.5%、Lv.500≈28.8%
+      const lvDmg = 0.3 * (1 - 1 / (1 + lv / 50));
+      const lvTaken = lvDmg * 0.5; // 承伤减免为输出成长的一半，趋近 -14.4%
+      let dmg = teamDmgMul * stance.dmgMul * (1 + lvDmg)
         * (1 + (tl.dmg || 0) * (D.TALENTS.find(x => x.id === 'dmg') || { perLevel: 0.04 }).perLevel);
-      let taken = teamTakenMul * stance.takenMul * Math.max(0.8, 1 - (lv - 1) * 0.01)
+      let taken = teamTakenMul * stance.takenMul * (1 - lvTaken)
         * Math.max(0.6, 1 - (tl.guard || 0) * (D.TALENTS.find(x => x.id === 'guard') || { perLevel: 0.05 }).perLevel);
       if (formation.id === 'spear' && slot < 2) dmg *= formation.frontDmg;
       if (formation.id === 'spear' && slot >= 2) taken *= formation.backTaken;
@@ -783,12 +790,13 @@
         }
       } else {
         row.afterPowerNav = m.powerNav;
-        const xp = 10 + (beatAll ? 8 : 0) + ((row.vs.sse && row.vs.sse.crit) || (row.vs.star && row.vs.star.crit) ? 5 : 0);
+        // 娱乐向保底：每日出战即可获得 10 XP 养成金，剩余部分靠全胜/暴击额外奖励
+        const xp = C.xpDailyBase + (beatAll ? 8 : 0) + ((row.vs.sse && row.vs.sse.crit) || (row.vs.star && row.vs.star.crit) ? 5 : 0);
         const ups = grantXp(m, xp);
         row.levelUp = ups;
         row.xpGained = xp;
         row.talentPoints = talentPointsOf(m);
-        if (ups > 0) lines.push('🎖️ ' + m.name + ' 升至 Lv.' + m.level + '「' + titleOf(m) + '」，战斗系数提升'
+        if (ups > 0) lines.push('🎖️ ' + m.name + ' 升至 Lv.' + m.level + '「' + titleOf(m).icon + ' ' + titleOf(m).name + '」，战斗系数提升'
           + (talentPointsOf(m) > 0 ? '，获得 ' + talentPointsOf(m) + ' 点天赋！' : '！'));
       }
       m.prevAccountNav = m.accountNav;

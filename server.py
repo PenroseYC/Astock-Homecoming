@@ -35,7 +35,7 @@ TEXT_CACHE = {}       # (url, encoding) -> (fetched_at, text)
 DISK_CACHE = ROOT / "data" / "cache"
 SAVE_FILE = ROOT / "data" / "save.json"   # 游戏存档权威副本（run + meta）
 DISK_CACHE_TTL = 30 * 60   # 磁盘缓存保留 30 分钟，主要服务冷启动与上游抖动
-QUOTE_TTL = 300        # 5 分钟缓存：允许最多 5 分钟延迟，换取更高稳定性
+QUOTE_TTL = 60         # 1 分钟缓存：游戏实时性与稳定性的平衡点；上游失败时才回退磁盘缓存
 
 INDEX_SECIDS = {"sse": "1.000001", "star": "1.000688"}
 INDEX_NAMES = {"sse": "上证指数", "star": "科创50"}
@@ -207,32 +207,41 @@ def fetch_json(url, ttl=QUOTE_TTL):
     now = time.time()
     if url in CACHE and now - CACHE[url][0] < ttl:
         return CACHE[url][1]
-    disk = _disk_read("json", url, DISK_CACHE_TTL)
-    if disk:
-        CACHE[url] = disk
-        return disk[1]
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=8) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        # 磁盘缓存仅作上游失败时的兜底（可能陈旧），不作为常规数据源
+        disk = _disk_read("json", url, DISK_CACHE_TTL)
+        if disk:
+            log("上游JSON失败，回退磁盘缓存(可能陈旧): %s" % str(e)[:80])
+            CACHE[url] = disk
+            return disk[1]
+        raise
     CACHE[url] = (now, data)
     _disk_write("json", url, data)
     return data
 
 
 def fetch_text(url, ttl=QUOTE_TTL, encoding="utf-8"):
-    """腾讯行情返回纯文本（快照 GBK / K线 UTF-8），进程内 + 磁盘双层缓存。"""
+    """腾讯行情返回纯文本（快照 GBK / K线 UTF-8）；内存短缓存，磁盘仅作上游失败兜底。"""
     now = time.time()
     key = (url, encoding)
     if key in TEXT_CACHE and now - TEXT_CACHE[key][0] < ttl:
         return TEXT_CACHE[key][1]
     disk_key = url + "|enc=" + encoding
-    disk = _disk_read("text", disk_key, DISK_CACHE_TTL)
-    if disk:
-        TEXT_CACHE[key] = disk
-        return disk[1]
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        text = resp.read().decode(encoding, "replace")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            text = resp.read().decode(encoding, "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        disk = _disk_read("text", disk_key, DISK_CACHE_TTL)
+        if disk:
+            log("上游文本失败，回退磁盘缓存(可能陈旧): %s" % str(e)[:80])
+            TEXT_CACHE[key] = disk
+            return disk[1]
+        raise
     TEXT_CACHE[key] = (now, text)
     _disk_write("text", disk_key, text)
     return text
