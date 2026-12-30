@@ -20,28 +20,40 @@
 
 <div align="center">
 
-**K线黑山 · 双魔王** —— 实时指数 + 护盾条 + 魔王台词，战争永远在进行
+**K线黑山 · 双魔王** —— 当周轮换指数 + 板块魔王团本 + 护盾条 + 魔王台词，战争永远在进行
 
-<img src="docs/screenshots/bosses.png" width="420" alt="K线黑山双魔王与金十快讯"/>
+<img src="docs/screenshots/bosses-v2.2.1.png" width="420" alt="K线黑山双魔王、板块魔王团本与金十快讯"/>
 
 </div>
 
 <table>
 <tr>
-<td width="50%"><img src="docs/screenshots/roster.png" alt="队员花名册"/></td>
-<td width="50%"><img src="docs/screenshots/topbar.png" alt="实时指数顶栏"/></td>
+<td width="50%"><img src="docs/screenshots/roster-v2.2.1.png" alt="队员花名册"/></td>
+<td width="50%"><img src="docs/screenshots/topbar-v2.2.1.png" alt="实时指数顶栏"/></td>
 </tr>
 <tr>
-<td>🛡️ <b>队员花名册</b>：日漫立绘 + 等级称号 + 独立净值/持仓/战损，一人一套房</td>
-<td>📊 <b>实时指数顶栏</b>：上证指数 / 科创50 现价与涨跌，红涨绿跌尽收眼底</td>
+<td>🛡️ <b>队员花名册</b>：日漫立绘 + 等级称号 + 独立净值/持仓/血量（10000 HP），一人一套房</td>
+<td>📊 <b>实时指数顶栏</b>：当周值守指数（每周轮换）现价与涨跌，红涨绿跌尽收眼底</td>
 </tr>
 </table>
 
 <div align="center">
 
-**全局视野** —— 三栏作战指挥台：魔王战线 / 花名册 / 交易台，一目了然
+**全局视野** —— 三栏作战指挥台：魔王战线 / 花名册与公会作战室 / 交易台与选股分析，一目了然
 
-<img src="docs/screenshots/overview.png" width="820" alt="游戏全景"/>
+<img src="docs/screenshots/overview-v2.2.1.png" width="820" alt="游戏全景"/>
+
+</div>
+
+<div align="center">
+
+**🔍 选股分析** —— 鉴宝报告（五维评级）+ 战术雷达（六指标），点击股票池即可生成
+
+<img src="docs/screenshots/analysis-v2.2.1.png" width="640" alt="鉴宝报告与战术雷达"/>
+
+**🔭 公会侦察兵** —— 免费信号扫描，六大范围（我的股票池 / 沪深300 / 中证500 / 科创100 / 科创50 / 上证50）按需拉取
+
+<img src="docs/screenshots/scout-v2.2.1.png" width="560" alt="公会侦察兵"/>
 
 </div>
 
