@@ -463,9 +463,12 @@
     return D.SECTORS.filter(sec => s.includes(sec)).slice(0, 3);
   }
 
-  async function loadNews(kind, keyword, cursor, append) {
+  async function loadNews(kind, keyword, cursor, append, opts) {
     newsKind = kind || 'flash';
     newsKeyword = keyword || '';
+    // v3.0.6 后台轮询刷新（opts.background）：不渲染「加载中」中间态——
+    // 否则每轮轮询 news-slot 会经历 原内容→转圈→原内容 的重写，页面跟着抖
+    const background = !!(opts && opts.background);
     if (M.getMode() === 'demo') {
       newsFeed = null;
       newsError = '';
@@ -475,7 +478,7 @@
     }
     newsLoading = true;
     newsError = '';
-    if (ctx) render(ctx.getState());
+    if (ctx && !background) render(ctx.getState());
     try {
       let url = M.getBase().replace(/\/$/, '') + '/news?kind=' + encodeURIComponent(newsKind) + '&limit=8';
       if (newsKind.startsWith('search') && newsKeyword) url += '&keyword=' + encodeURIComponent(newsKeyword);
@@ -3897,7 +3900,7 @@
     // 轮询刷新时若玩家正在输入关键词，不重绘以免丢失输入焦点
     const active = document.activeElement;
     if (active && active.id === 'news-keyword') return;
-    return loadNews(newsKind, newsKeyword, null, false);
+    return loadNews(newsKind, newsKeyword, null, false, { background: true });
   }
 
   root.GameUI = { init, render, toast, setError, setHealth, loadNews, refreshNews, avatarSVG, bossSVG, codexHTML, QUIPS_EXPORT,
