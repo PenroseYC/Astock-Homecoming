@@ -1,6 +1,7 @@
 /* Astock-Homecoming · 历练系统静态设定（试炼塔 / 职业技能 / 属性 / 品阶词条 / 转职 / 副本 / 商店）
- * 纯数据无逻辑，Node 可 require。图片约定见 assets/trial/README.md：
- * assets/trial/mon_<id>.png / elite_<id>.png / boss_<id>.png，缺失自动回退 emoji。 */
+ * 纯数据无逻辑，Node 可 require。图片约定见 assets/trial/README.md（本地）：
+ * assets/trial/{mon|elite|boss}_<id>.webp、bg_zone<N>.webp、banner_trial.webp、emblem_trial.webp，
+ * 由 tools/optimize_trial_assets.py 从 1024² PNG 原图压缩而来；缺失自动回退 emoji / 渐变。 */
 (function (root, factory) {
   const data = factory();
   if (typeof module === 'object' && module.exports) module.exports = data;
@@ -8,6 +9,9 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
+  const IMG_EXT = '.webp';
+  const IMG_DIR = 'assets/trial/';
+  const trialImg = name => IMG_DIR + name + IMG_EXT;
   // ===== 区域（5 区 × 100 层）=====
   // monsters: 每区 4 种小怪，非整十层随机抽 3 种上阵
   const ZONES = [
@@ -308,6 +312,7 @@
     ZONES, SKILLS, SKILL_SCALE_PER, NORMAL_ATK, ATTRS, ATTR_CAP, RESPEC_BASE,
     RARITY, SLOTS, DISENCHANT_STONES, AFFIXES, ENHANCE_CFG, ASCEND_CFG, JOB_TIERS,
     DUNGEONS, SPEEDUP_CFG, SHOP_POOL, SHOP_SIZE, REC_POWER, PEAK_AFFIXES,
-    TRIAL_CFG, TRIAL_ACHIEVEMENTS
+    TRIAL_CFG, TRIAL_ACHIEVEMENTS,
+    IMG_EXT, IMG_DIR, trialImg
   };
 });

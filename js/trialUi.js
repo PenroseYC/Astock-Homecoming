@@ -118,7 +118,7 @@
     wrap.innerHTML = `
       <div class="modal-mask trial-mask" id="trial-modal">
         <div class="modal trial-panel">
-          <div class="modal-head trial-head">
+          <div class="modal-head trial-head" style="--trial-head-bg:url('${D.trialImg('banner_trial')}')">
             <h2>⚔️ 历练 · ${esc(zone.name)}${nextFloor > 500 ? ' · 巅峰层' : ''}</h2>
             <div class="trial-currency">
               <span title="金币">💰 ${fmt(t.coins)}</span>
@@ -171,7 +171,7 @@
       ? (isBoss ? '👹 强化首领' : '🏔️ 第 ' + fdef.floor + ' 层 · 巅峰')
       : (isBoss ? '👹 首领' : isElite ? '🗿 层主' : '👾 第 ' + fdef.floor + ' 层');
     return `
-      <div class="trial-stage ${isBoss ? 'stage-boss' : ''} ${isPeak ? 'stage-peak' : ''}" style="border-color:${fdef.zone.color};--trial-bg:url('assets/trial/bg_zone${fdef.zone.zoneId}.png')">
+      <div class="trial-stage ${isBoss ? 'stage-boss' : ''} ${isPeak ? 'stage-peak' : ''}" style="border-color:${fdef.zone.color};--trial-bg:url('${D.trialImg('bg_zone' + fdef.zone.zoneId)}')">
         <div class="trial-stage-head">
           <span class="trial-floor-tag">${tag} · ${esc(fdef.name)}</span>
           <span class="muted">${esc(fdef.zone.name)}${isPeak ? ' · 巅峰层' : ''} · 推荐战力 ${fmt(rec)}</span>
@@ -226,7 +226,7 @@
     </div>`;
   }
   function trialImg(fdef, e) {
-    const src = 'assets/trial/' + fdef.img;
+    const src = D.IMG_DIR + fdef.img;
     return `<img src="${src}" alt="" onerror="this.remove()" loading="lazy">`;
   }
   function battleFootHTML(state) {

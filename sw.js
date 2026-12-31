@@ -1,11 +1,11 @@
-/* Astock-Homecoming · Service Worker（v4.2.0）
+/* Astock-Homecoming · Service Worker（v4.2.1）
  * 策略：HTML / JS / CSS network-first（始终拿最新，失败回退缓存），
  *       图片等其它静态 cache-first；API 不缓存；断网时用缓存的 index.html 兜底。
  * 注意：每次发布静态资源更新请递增 CACHE 版本号。
  * v3.0.2：预缓存 URL 带 ?v= 参数，与 index.html 实际引用对齐——
  * 带参与不带参是不同缓存条目，旧列表预缓存的资源永远不会命中（白拉一遍流量）。 */
-const CACHE = 'battlestock-v4.2.0';
-const V = '?v=4.2.0';
+const CACHE = 'battlestock-v4.2.1';
+const V = '?v=4.2.1';
 const ASSETS = [
   './',
   './index.html',

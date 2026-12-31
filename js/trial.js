@@ -81,14 +81,14 @@
       const b = floor > 500 ? { id: 'demonlord', name: '深渊魔君·巅峰', emoji: '👹' } : zone.boss;
       return {
         type, zone, floor, isPeak: floor > 500,
-        name: b.name, emoji: b.emoji, img: 'boss_' + b.id + '.png',
+        name: b.name, emoji: b.emoji, img: 'boss_' + b.id + D.IMG_EXT,
         enemies: [{ id: b.id, name: b.name, emoji: b.emoji, hpMul: 1, atkMul: 1, boss: true }]
       };
     }
     if (type === 'elite') {
       return {
         type, zone, floor, isPeak: floor > 500,
-        name: zone.elite.name, emoji: zone.elite.emoji, img: 'elite_' + zone.elite.id + '.png',
+        name: zone.elite.name, emoji: zone.elite.emoji, img: 'elite_' + zone.elite.id + D.IMG_EXT,
         enemies: [{ id: zone.elite.id, name: zone.elite.name, emoji: zone.elite.emoji, hpMul: 1, atkMul: 1, elite: true }]
       };
     }
@@ -105,7 +105,7 @@
       type, zone, floor, isPeak: floor > 500,
       name: trio.map(m => m.name).join(' / '),
       emoji: trio[0].emoji,
-      img: 'mon_' + trio[0].id + '.png',
+      img: 'mon_' + trio[0].id + D.IMG_EXT,
       enemies: trio.map(m => ({ id: m.id, name: m.name, emoji: m.emoji, hpMul: m.hpMul, atkMul: m.atkMul }))
     };
   }

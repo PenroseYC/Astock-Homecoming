@@ -2,7 +2,7 @@
   "name": "Astock-Homecoming",
   "short_name": "BattleStock",
   "description": "把炒股变成一场热血团本——用真金白银的K线，向三千点宣战！",
-  "version": "4.2.0",
+  "version": "4.2.1",
   "start_url": ".",
   "display": "standalone",
   "background_color": "#141a2e",

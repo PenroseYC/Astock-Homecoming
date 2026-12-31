@@ -26,5 +26,8 @@ data/*.json
 !data/.gitkeep
 .workbuddy/
 
+# 历练美术原图（1024² PNG，单张 2MB+）：只入库 tools/optimize_trial_assets.py 压出的 .webp
+assets/trial/*.png
+
 # 安全扫描插件（Mimosa）的本地扫描记录
 .mimosa/

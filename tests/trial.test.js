@@ -511,12 +511,17 @@ console.log('\n=== 13. 节奏模拟器 ===');
     const HOUR = 3600, DAY = 24 * HOUR, MIN = 60;
     let gameSec = 0;
     let seed = 9000;
-    let floorAt500 = 0;
+    let floorAt500 = 0, floorAtLv10 = 0;
+    let firstLossFloor = 0, firstLossSec = 0, lossesBefore50 = 0;
     const hit = {};
     // PLAN §4.2「累计时长」列（秒）
     const targets = { 10: 600, 30: 1320, 50: 2100, 100: 3.5 * HOUR, 150: 10 * HOUR, 200: 22 * HOUR, 300: 55 * HOUR, 400: 110 * HOUR, 500: 190 * HOUR };
     function mark() {
-      for (const k of Object.keys(targets)) if (!hit[k] && state.members[0].level >= +k) { hit[k] = gameSec; if (+k === 500) floorAt500 = t.bestFloor; }
+      for (const k of Object.keys(targets)) if (!hit[k] && state.members[0].level >= +k) {
+        hit[k] = gameSec;
+        if (+k === 500) floorAt500 = t.bestFloor;
+        if (+k === 10) floorAtLv10 = t.bestFloor; // 等级↔层数配对：Lv10 应≈第 10 层
+      }
     }
     function autoTier() { for (const m of state.members) Trial.breakthrough(m, t); }
     function autoAttr(m) {
@@ -545,6 +550,9 @@ console.log('\n=== 13. 节奏模拟器 ===');
         autoEnhance(); autoTier();
         return true;
       }
+      // 「首次卡关」：记下第一场败仗的层数与时刻；Lv50 之前的败场合计（首日卡关强度）
+      if (!firstLossFloor) { firstLossFloor = floor; firstLossSec = gameSec; }
+      if (!hit[50]) lossesBefore50++;
       gameSec += 30; // 卡关 30s 强化后重试
       autoEnhance();
       return false;
@@ -608,10 +616,10 @@ console.log('\n=== 13. 节奏模拟器 ===');
       if (process.env.TRACE) console.log('  day', day, 'Lv', state.members.map(m => m.level).join('/'), 'floor', t.bestFloor, 'tier', state.members.map(m => m.trial.jobTier).join(''), 'coins', Math.round(t.coins), 'stones', t.stones, 'tcoin', t.trialCoin);
     }
     for (const m of state.members) autoAttr(m);
-    return { hit, targets, level: state.members[0].level, floor: t.bestFloor, floorAt500 };
+    return { hit, targets, level: state.members[0].level, floor: t.bestFloor, floorAt500, floorAtLv10, firstLossFloor, firstLossSec, lossesBefore50 };
   }
   const sim = simulate();
-  const HOUR = 3600, DAY = 24 * HOUR;
+  const HOUR = 3600, DAY = 24 * HOUR, MIN = 60;
   const dayOf = k => sim.hit[k] != null ? sim.hit[k] / DAY : null;
   // 验收目标：PLAN §4.2「对应天」列（计划 G3「约 28 天登顶」）；Lv50 按当天 35 分钟。
   // Lv10/Lv30 的分钟目标与「1 回合 = 1 秒、前 10 层 1~8 回合」的战斗节拍结构性不兼容（实测 ~1 分钟到 Lv10），只记录不守门。
@@ -638,6 +646,12 @@ console.log('\n=== 13. 节奏模拟器 ===');
   ok(sim.level >= 480, '28 天模拟 Lv≥480（实际 Lv' + sim.level + '）');
   ok(sim.floor >= 450, '28 天模拟层数 ≥450（实际第 ' + sim.floor + ' 层）');
   ok(within >= 6, '到达表「对应天」列 ±30%：' + within + '/7 项达标（Lv50 + Lv100~500；守门线 ≥6）');
+  // 前期体验守门（v4.2.1 修订口径：分钟目标与「1 回合 = 1 秒、前 10 层 1~8 回合」节拍结构性不兼容，
+  // 改守「等级↔层数配对」与「首次卡关时机」——PLAN §4.2 v4.2 修订版）
+  ok(sim.floorAtLv10 >= 8 && sim.floorAtLv10 <= 14, 'Lv10 ≈ 第 10 层（实际第 ' + sim.floorAtLv10 + ' 层到达 Lv10）');
+  ok(sim.firstLossFloor >= 10, '前 10 层零卡关、自动连破「开场就爽」（首次卡关在第 ' + sim.firstLossFloor + ' 层）');
+  ok(sim.firstLossFloor <= 50 && sim.firstLossSec <= 15 * MIN, '首次卡关落在首日前 15 分钟、第 50 层前（第 ' + sim.firstLossFloor + ' 层 · ' + Math.round(sim.firstLossSec / MIN) + ' 分钟）→ 强化/加点/换装后突破');
+  ok(sim.lossesBefore50 >= 1 && sim.lossesBefore50 <= 60, 'Lv50 之前有卡关但不至于劝退（败 ' + sim.lossesBefore50 + ' 场）');
 }
 
 // ===== 14. 巅峰层 · 名人堂（Phase 3）=====
