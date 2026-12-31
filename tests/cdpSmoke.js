@@ -134,9 +134,16 @@ async function main() {
     await connect();            // 导航后重连
     await waitFor(async () => (await evalJson('document.readyState')) === 'complete', 20000, '页面加载');
     ok((await evalJson(`document.querySelectorAll('.boss-card').length`)) >= 1, '页面加载：魔王卡渲染');
-    // v3.0.5 实时涨跌气泡：首次行情快照渲染后队员/魔王头顶应出现 .quote-bubble
-    ok((await evalJson(`document.querySelectorAll('.quote-bubble').length`)) >= 1,
-      '实时涨跌气泡出现（v3.0.5：首次加载即弹，含数字）');
+    // v3.0.5 实时涨跌气泡：等首份行情快照渲染（异步，约 2~3s）后应出现 .quote-bubble。
+    // 登录弹窗打开时气泡会推迟 1.5s 补弹（v3.0.5 视觉调优），故先关弹窗再等
+    await clickAndWait('[data-act="login-close"]', 300).catch(() => {});
+    let bubbleSeen = true;
+    try {
+      await waitFor(async () =>
+        (await evalJson(`document.querySelectorAll('.quote-bubble').length`)) >= 1,
+        12000, '实时涨跌气泡出现');
+    } catch (e) { bubbleSeen = false; }
+    ok(bubbleSeen, '实时涨跌气泡出现（v3.0.5：行情快照渲染后即弹，含数字）');
 
     // 6) 切离线演示（确定性合成行情，不依赖上游）
     await clickAndWait('[data-act="toggle-mode"]', 1500);
