@@ -320,12 +320,16 @@ body {
 
 /* v3.0.5 实时涨跌气泡：数字为主体 + 大波动追加台词（红涨绿跌） */
 .quote-bubble {
-  position: absolute; left: 50%; top: -14px; transform: translateX(-50%);
-  z-index: 13; padding: 3px 10px; text-align: center; white-space: nowrap;
+  position: fixed; z-index: 60; padding: 3px 10px; text-align: center; white-space: nowrap;
   background: #fffdf4; border: 2.5px solid var(--ink); border-radius: 12px;
   box-shadow: 0 3px 0 rgba(43,26,16,.3); pointer-events: none;
-  animation: bubble-pop .25s cubic-bezier(.34,1.56,.64,1);
+  transform: translate(-50%, -100%);
+  animation: bubble-pop-up .25s cubic-bezier(.34,1.56,.64,1);
   transition: opacity .4s ease;
+}
+@keyframes bubble-pop-up {
+  0% { transform: translate(-50%, -100%) scale(.4); opacity: 0; }
+  100% { transform: translate(-50%, -100%) scale(1); opacity: 1; }
 }
 .quote-bubble::after {
   content: ''; position: absolute; left: 50%; bottom: -7px;

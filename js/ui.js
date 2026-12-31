@@ -96,18 +96,27 @@
     setTimeout(() => b.classList.add('hide'), 2600);
     setTimeout(() => b.remove(), 3100);
   }
-  // v3.0.5 实时涨跌气泡：数字为主体，大波动追加台词（红涨绿跌）
+  // v3.0.5 实时涨跌气泡：数字为主体，大波动追加台词（红涨绿跌）。
+  // 用 fixed 定位挂在 body 上、按宿主元素实时坐标锚定——避免被后续
+  // render 的 innerHTML 重建整块清掉（fetchUniverse/新闻刷新都会重绘）。
   function showQuoteBubble(host, chg, quip) {
     if (!host || !isFinite(chg)) return;
-    const old = host.querySelector('.quote-bubble');
-    if (old) old.remove();
+    const rect = host.getBoundingClientRect();
+    if (!rect || (!rect.width && !rect.height)) return;
+    if (host._quoteBubble) host._quoteBubble.remove();
     const b = document.createElement('div');
     b.className = 'quote-bubble ' + (chg >= 0 ? 'up' : 'down') + (Math.abs(chg) >= 3 ? ' strong' : '');
     b.innerHTML = '<b>' + (chg >= 0 ? '+' : '') + Number(chg).toFixed(2) + '%</b>'
       + (quip ? '<span>' + esc(quip) + '</span>' : '');
-    host.appendChild(b);
+    b.style.left = (rect.left + rect.width / 2) + 'px';
+    b.style.top = Math.max(6, rect.top - 4) + 'px';
+    document.body.appendChild(b);
+    host._quoteBubble = b;
     setTimeout(() => b.classList.add('hide'), 3600);
-    setTimeout(() => b.remove(), 4100);
+    setTimeout(() => {
+      b.remove();
+      if (host._quoteBubble === b) host._quoteBubble = null;
+    }, 4100);
   }
   function injectFX(el, kind, durMs) {
     const html = root.GameFX ? root.GameFX.overlay(kind) : '';
