@@ -36,6 +36,48 @@
   let lastMarketSig = null;      // 上次行情签名：仅在价格真正变化时触发反应动画
   let lastBubbleSig = null;      // v3.0.5 上次气泡签名：每轮行情快照（含首次）都弹实时涨跌气泡
   let bubbleDeferTimer = null;   // 弹窗打开时的补弹定时器
+
+  // ===== v3.0.6 外科手术式刷新 =====
+  // 区块写入器：新 HTML 与上次 authored HTML 一致时直接跳过写入——
+  // 不闪动、不重置滚动/悬停/输入；变化时写入后按序恢复可滚动子元素的滚动位置。
+  // 解决「每 20s 行情轮询整页重绘 → 选股列表滚动被打断、界面跟着抖动」的问题。
+  const lastAuthoredHTML = new Map();
+  function captureScrolls(el) {
+    const out = [];
+    const all = el.querySelectorAll('*');
+    for (let i = 0; i < all.length; i++) {
+      const n = all[i];
+      if (n.clientHeight > 0 && n.scrollHeight > n.clientHeight + 2) out.push([i, n.scrollTop, n.scrollLeft]);
+    }
+    return out;
+  }
+  function restoreScrolls(el, map) {
+    if (!map || !map.length) return;
+    const all = el.querySelectorAll('*');
+    for (let k = 0; k < map.length; k++) {
+      const n = all[map[k][0]];
+      if (n && n.clientHeight > 0 && n.scrollHeight > n.clientHeight + 2) {
+        try { n.scrollTop = map[k][1]; n.scrollLeft = map[k][2]; } catch (e) { /* ignore */ }
+      }
+    }
+  }
+  function sectionWriter(id) {
+    return {
+      set innerHTML(html) {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (lastAuthoredHTML.get(id) === html) return;
+        lastAuthoredHTML.set(id, html);
+        const scrolls = captureScrolls(el);
+        el.innerHTML = html;
+        restoreScrolls(el, scrolls);
+      },
+      get innerHTML() {
+        const el = document.getElementById(id);
+        return el ? el.innerHTML : '';
+      }
+    };
+  }
   // ===== 军师自动驾驶 =====
   let apLoading = null;          // { memberId, done, total } 正在拉因子面板
   let apSeq = 0;                 // 防竞态序号
@@ -578,7 +620,7 @@
   }
 
   function renderHealth(state) {
-    const slot = document.getElementById('health-slot');
+    const slot = sectionWriter('health-slot');
     if (!slot) return;
     const snap = state.snapshot;
     const h = healthInfo || state.health || null;
@@ -605,7 +647,7 @@
   }
 
   function renderRisk(state) {
-    const slot = document.getElementById('risk-slot');
+    const slot = sectionWriter('risk-slot');
     if (!slot) return;
     const alerts = E.riskAlerts(state);
     if (!alerts.length) { slot.innerHTML = ''; return; }
@@ -917,7 +959,7 @@
   }
   // ===== S1 军师卡槽 =====
   function renderStrategist(state) {
-    const slot = document.getElementById('strategist-slot');
+    const slot = sectionWriter('strategist-slot');
     if (!slot) return;
     const m = state.members.find(x => x.id === selectedMemberId);
     if (!m) { slot.innerHTML = ''; return; }
@@ -1139,7 +1181,7 @@
   }
 
   function renderScout() {
-    const slot = document.getElementById('scout-slot');
+    const slot = sectionWriter('scout-slot');
     if (!slot) return;
     const canScan = !scoutLoading;
     const uni = SCOUT_UNIVERSES.find(u => u.id === scoutIndex) || SCOUT_UNIVERSES[0];
@@ -1331,7 +1373,7 @@
 
   // ===== B1 板块魔王团本 UI =====
   function renderSectorBoss(state) {
-    const slot = document.getElementById('sector-boss-slot');
+    const slot = sectionWriter('sector-boss-slot');
     if (!slot) return;
     if (!state.sectorBossOfWeek) { slot.innerHTML = ''; return; }
     const sb = D.SECTOR_BOSSES.find(x => x.id === state.sectorBossOfWeek);
@@ -2984,13 +3026,13 @@
     });
     const names = { roster: '招募与编队', trade: '交易进行中', report: '战报结算', victory: '屠魔成功', defeat: '挑战失败' };
     document.getElementById('phase-badge').textContent = names[state.phase] || '';
-    document.getElementById('boss-list').innerHTML = renderBosses(state);
+    sectionWriter('boss-list').innerHTML = renderBosses(state);
     renderSectorBoss(state);
     renderHealth(state);
     renderRisk(state);
-    document.getElementById('news-slot').innerHTML = renderNews(state);
-    document.getElementById('guild-slot').innerHTML = renderGuild(state);
-    document.getElementById('tactic-slot').innerHTML = renderTactics(state);
+    sectionWriter('news-slot').innerHTML = renderNews(state);
+    sectionWriter('guild-slot').innerHTML = renderGuild(state);
+    sectionWriter('tactic-slot').innerHTML = renderTactics(state);
     renderStrategist(state);
     renderScout();
     renderAppraise();
@@ -2998,8 +3040,8 @@
     // S5 名人堂：入口在「组合总览」弹窗底部，主界面不再渲染常驻卡片
     const hallSlot = document.getElementById('hall-slot');
     if (hallSlot) hallSlot.innerHTML = '';
-    document.getElementById('squad-slot').innerHTML = renderRoster(state);
-    document.getElementById('trade-slot').innerHTML = renderTrade(state);
+    sectionWriter('squad-slot').innerHTML = renderRoster(state);
+    sectionWriter('trade-slot').innerHTML = renderTrade(state);
 
     const settledToday = state.snapshot && state.settledDates.includes(state.snapshot.tradeDate);
     const btn = document.getElementById('btn-settle');

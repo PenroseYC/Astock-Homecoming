@@ -4,8 +4,8 @@
  * 注意：每次发布静态资源更新请递增 CACHE 版本号。
  * v3.0.2：预缓存 URL 带 ?v= 参数，与 index.html 实际引用对齐——
  * 带参与不带参是不同缓存条目，旧列表预缓存的资源永远不会命中（白拉一遍流量）。 */
-const CACHE = 'battlestock-v3.0.5';
-const V = '?v=3.0.5';
+const CACHE = 'battlestock-v3.0.6';
+const V = '?v=3.0.6';
 const ASSETS = [
   './',
   './index.html',
