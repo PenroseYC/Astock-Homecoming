@@ -44,8 +44,11 @@
   }
 
   // ===== K 线清洗 =====
+  // 防御：链路上若误传非数组（如缓存键字符串、包装对象），一律按空数据处理，
+  // 避免 (klines || []).filter 在真值非数组时抛 TypeError。
   function validKlines(klines) {
-    return (klines || []).filter(k => k && isFinite(Number(k.close)) && Number(k.close) > 0);
+    if (!Array.isArray(klines)) return [];
+    return klines.filter(k => k && isFinite(Number(k.close)) && Number(k.close) > 0);
   }
 
   function closesOf(klines) {

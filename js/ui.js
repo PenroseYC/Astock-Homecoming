@@ -2093,7 +2093,8 @@
     progress: { done: 0, total: 0, stage: '' },
     results: [],          // [{templateId, ok, stats, curve, ...}]
     error: '',
-    panel: null,          // 复用已拉取的 K 线面板
+    panel: null,          // 复用已拉取的 K 线面板（code → klines[]，保持纯净）
+    panelKey: null,       // 面板缓存键（codes|bars），独立于面板对象存放
     expanded: null        // 展开查看曲线的模板 id
   };
 
@@ -2255,6 +2256,7 @@
       uniSel.addEventListener('change', e => {
         apBtState.universe = Number(e.target.value);
         apBtState.panel = null;   // 换池子要重拉
+        apBtState.panelKey = null;
         apBtReset(); renderApBacktest();
       });
     }
@@ -2271,11 +2273,14 @@
   }
 
   // 拉候选池历史 K 线（实时走 /api/history，离线用确定性合成数据）
+  // 注意：面板对象必须纯净（仅 code → klines[]）。缓存键存独立字段 panelKey，
+  // 严禁混进面板——否则回测/选股遍历 Object.keys 时会把字符串当 K 线处理而崩溃。
   async function apBtLoadPanel(state, codes, bars) {
-    if (apBtState.panel && apBtState.panel._key === codes.join(',') + '|' + bars) {
+    const key = codes.join(',') + '|' + bars;
+    if (apBtState.panel && apBtState.panelKey === key) {
       return apBtState.panel;
     }
-    const panel = { _key: codes.join(',') + '|' + bars };
+    const panel = {};
     const demo = M.getMode() === 'demo';
     let done = 0;
     for (const code of codes) {
@@ -2288,9 +2293,8 @@
       apBtState.progress = { done, total: codes.length, stage: '拉取历史 K 线' };
       if (done % 5 === 0) renderApBacktest();
     }
-    delete panel._key;
     apBtState.panel = panel;
-    apBtState.panel._key = codes.join(',') + '|' + bars;
+    apBtState.panelKey = key;
     return panel;
   }
 
@@ -2304,7 +2308,7 @@
       const codes = E.autoPilotUniverse(state, apBtState.universe);
       if (!codes.length) throw new Error('没有可用行情的候选标的，请先刷新行情。');
       const panel = await apBtLoadPanel(state, codes, apBtState.bars);
-      const usable = Object.keys(panel).filter(k => k !== '_key');
+      const usable = Object.keys(panel);   // 面板已纯净，无杂键
       if (usable.length < 3) throw new Error('可用历史数据不足（有效 ' + usable.length + ' 只）');
       const sectors = {}, amounts = {};
       for (const c of usable) {

@@ -394,19 +394,56 @@ def log(msg):
     print("[%s] %s" % (datetime.now().strftime("%H:%M:%S"), msg), flush=True)
 
 
+# ===== 进程内解析缓存（v3.0.2 性能修复）=====
+# data.js 全文读取 + 双正则解析是每请求最重的固定开销（几百 KB × 侦察兵/回测批量扫描放大）。
+# 池子在进程生命周期内几乎不变：解析结果按 data.js mtime 失效，缓存后每请求零 IO。
+_DATA_JS_CACHE = {"mtime": None, "codes": None, "sectors": None}
+
+
+def _file_mtime(p):
+    try:
+        return p.stat().st_mtime
+    except OSError:
+        return None
+
+
+def _data_js_parsed():
+    """data.js 正则解析缓存。返回 ({code: secid}, {sector: [code,...]})。"""
+    path = ROOT / "js" / "data.js"
+    mtime = _file_mtime(path)
+    c = _DATA_JS_CACHE
+    if c["codes"] is not None and c["mtime"] == mtime:
+        return c["codes"], c["sectors"]
+    text = path.read_text(encoding="utf-8")
+    pairs = re.findall(r"code:\s*'(\d{6})',\s*market:\s*'(SH|SZ)'", text)
+    codes = {code: ("1." if mkt == "SH" else "0.") + code for code, mkt in pairs}
+    sectors = {}
+    for code, sec in re.findall(r"code:\s*'(\d{6})'[\s\S]*?sector:\s*'([^']+)'", text):
+        sectors.setdefault(sec, []).append(code)
+    c["codes"], c["sectors"], c["mtime"] = codes, sectors, mtime
+    return codes, sectors
+
+
+_STOCK_CODES_CACHE = {"merged": None, "at": 0.0}
+
+
 def load_stock_codes():
     """从 js/data.js 读取真实股票池，保持前后端单一数据源。
     v1.2 修复：合并存档中的自选股（run.extraStocks），否则 /api/history、
     /api/indicators 对自选股返回 400，鉴宝/K线/雷达全部显示"数据不足"。
-    v2.1 扩容：合并沪深300成分股（新浪名单，磁盘缓存每日更新）。"""
-    text = (ROOT / "js" / "data.js").read_text(encoding="utf-8")
-    pairs = re.findall(r"code:\s*'(\d{6})',\s*market:\s*'(SH|SZ)'", text)
-    codes = {code: ("1." if mkt == "SH" else "0.") + code for code, mkt in pairs}
-    # 合并沪深300成分股（36基础池优先保留原定义，避免覆盖 sector/board 元信息）
-    codes.update(load_hs300_codes())
-    # 合并自选股注册表（data/save.json → run.extraStocks）
-    codes.update(load_extra_stocks())
-    return codes
+    v2.1 扩容：合并沪深300成分股（新浪名单，磁盘缓存每日更新）。
+    v3.0.2 性能：data.js 解析走进程内缓存；hs300/extra 段 60 秒节流——
+    save.json 被前端每 20s 重写，不能跟 mtime 走；60s 内自选股变更延迟进快照可接受
+    （/api/history 与 /api/indicators 对任意 A 股有 code_to_secid 兜底，不受此延迟影响）。"""
+    base_codes, _ = _data_js_parsed()
+    c = _STOCK_CODES_CACHE
+    now = time.time()
+    if c["merged"] is None or now - c["at"] > 60:
+        codes = dict(base_codes)
+        codes.update(load_hs300_codes())
+        codes.update(load_extra_stocks())
+        c["merged"], c["at"] = codes, now
+    return c["merged"]
 
 
 HS300_LIST_URL = ("https://vip.stock.finance.sina.com.cn/quotes_service/api/json_v2.php"
@@ -597,6 +634,20 @@ def _disk_write(kind, key, data):
         log("磁盘缓存写入失败: %s" % e)
 
 
+# v3.0.2 稳定性：K 线 URL 按 code×limit×fqt 组合累积，批量扫描一天可达数千条目
+# （每条几十 KB），无淘汰会长期占用数百 MB。超限时按插入序清掉最早一半
+# （dict 保留插入序，近似 FIFO；与前端 market.js trimCache 同一策略）。
+CACHE_MAX_ENTRIES = 400
+
+
+def _trim_cache(d):
+    if len(d) <= CACHE_MAX_ENTRIES:
+        return
+    drop = len(d) // 2
+    for k in list(d.keys())[:drop]:
+        d.pop(k, None)
+
+
 def fetch_json(url, ttl=QUOTE_TTL):
     now = time.time()
     if url in CACHE and now - CACHE[url][0] < ttl:
@@ -614,6 +665,7 @@ def fetch_json(url, ttl=QUOTE_TTL):
             return disk[1]
         raise
     CACHE[url] = (now, data)
+    _trim_cache(CACHE)
     _disk_write("json", url, data)
     return data
 
@@ -637,6 +689,7 @@ def fetch_text(url, ttl=QUOTE_TTL, encoding="utf-8"):
             return disk[1]
         raise
     TEXT_CACHE[key] = (now, text)
+    _trim_cache(TEXT_CACHE)
     _disk_write("text", disk_key, text)
     return text
 
@@ -858,14 +911,9 @@ SECTOR_BOSS_MAP = {
 
 # 板块成分股映射（从 data.js STOCKS 的 sector 字段聚合）
 def sector_stocks():
-    """返回 {sector: [code,...]}，从 js/data.js 读取。"""
-    text = (ROOT / "js" / "data.js").read_text(encoding="utf-8")
-    # 简单正则提取 code/sector 对
-    pairs = re.findall(r"code:\s*'(\d{6})'[\s\S]*?sector:\s*'([^']+)'", text)
-    out = {}
-    for code, sec in pairs:
-        out.setdefault(sec, []).append(code)
-    return out
+    """返回 {sector: [code,...]}，从 js/data.js 读取（进程内缓存解析结果）。"""
+    _, sectors = _data_js_parsed()
+    return sectors
 
 
 def sector_index(sector, limit=30):
@@ -1142,6 +1190,7 @@ def fetch_news(kind="flash", keyword="", cursor=None, limit=8):
         "ageSec": 0
     }
     CACHE[cache_key] = (now, out)
+    _trim_cache(CACHE)
     return out
 
 
@@ -1463,12 +1512,38 @@ def api_factors(codes, names):
         "updatedAt": cst_now().strftime("%Y-%m-%d %H:%M:%S"),
     }
     CACHE[cache_key] = (now, out)
+    _trim_cache(CACHE)
     return out
 
 
 class Handler(BaseHTTPRequestHandler):
+    # ===== 本机访问白名单 =====
+    # 防线1（Host 校验）：DNS rebinding 攻击会把恶意域名解析到 127.0.0.1，
+    # 浏览器发出的请求 Host 头是攻击域名——直接 403 拒绝。
+    # 防线2（Origin 白名单）：CORS 响应头只对同源/file://（Origin: null）下发，
+    # 其他网页的跨域读取被浏览器拦截，防止任意网页窃取本机存档与行情。
+    def _allowed_hosts(self):
+        return {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT, "[::1]:%d" % PORT}
+
+    def _allowed_origins(self):
+        return {"http://127.0.0.1:%d" % PORT, "http://localhost:%d" % PORT, "null"}
+
+    def _check_host(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host and host in self._allowed_hosts():
+            return True
+        log("拒绝非本机 Host 请求: %r" % host)
+        self._send(403, {"error": "仅允许本机访问（Host 校验失败）"})
+        return False
+
     def _cors(self, no_store=True):
-        self.send_header("Access-Control-Allow-Origin", "*")
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin:
+            allowed = origin.lower() in {o.lower() for o in self._allowed_origins()}
+            if allowed:
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Vary", "Origin")
+            # 不在白名单：不发送 Allow-Origin，浏览器拦截跨域读取
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if no_store:
@@ -1509,6 +1584,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         """接收前端存档：POST /api/save {run, meta} → 原子写入 data/save.json。"""
+        if not self._check_host():
+            return
         parsed = urlparse(self.path)
         path = parsed.path
         if path.startswith("/api/"):
@@ -1539,15 +1616,21 @@ class Handler(BaseHTTPRequestHandler):
             tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
             tmp.replace(SAVE_FILE)
             return self._send(200, {"ok": True})
-        except (ValueError, OSError) as e:
+        except json.JSONDecodeError as e:
+            return self._send(400, {"error": "invalid JSON: " + str(e)})
+        except OSError as e:
             return self._send(500, {"error": str(e)})
 
     def do_OPTIONS(self):
+        if not self._check_host():
+            return
         self.send_response(204)
         self._cors()
         self.end_headers()
 
     def do_GET(self):
+        if not self._check_host():
+            return
         parsed = urlparse(self.path)
         qs = parse_qs(parsed.query)
         try:
@@ -1726,15 +1809,28 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, api_factors(codes, names))
         return self._send(404, {"error": "未知接口: " + path})
 
+    # v3.0.2 安全：静态服务白名单——只暴露前端资源。
+    # 之前整个根目录可读，config.local.json（金十密钥）、data/save.json（存档）、
+    # 全部源码与测试都能被浏览器直接 GET；file:// 页面（Origin: null）在本机 CORS
+    # 白名单内，等于任何下载打开的 HTML 都能偷走密钥。
+    STATIC_ALLOW_DIRS = ("css", "js", "assets", "docs")
+    STATIC_ALLOW_FILES = ("index.html", "manifest.json", "sw.js", "favicon.ico", "robots.txt")
+
     def _send_static(self, rel_path):
-        """安全静态文件服务：只允许根目录内的文件，防目录穿越。"""
+        """安全静态文件服务：防目录穿越 + 前端资源白名单。"""
         rel = rel_path.lstrip("/") or "index.html"
         target = (STATIC_DIR / rel).resolve()
         try:
             target.relative_to(STATIC_DIR.resolve())
         except ValueError:
             return self._send(403, {"error": "禁止访问"})
-        if not target.exists() or not target.is_file():
+        if target.exists() and target.is_file():
+            parts = [p for p in rel.split("/") if p not in ("", ".")]
+            allowed = (len(parts) == 1 and parts[0] in self.STATIC_ALLOW_FILES) or \
+                (len(parts) >= 2 and parts[0] in self.STATIC_ALLOW_DIRS)
+            if not allowed:
+                return self._send(403, {"error": "禁止访问"})
+        elif not target.exists() or not target.is_file():
             # SPA 兜底：未知路径返回 index.html
             target = STATIC_DIR / "index.html"
         ext = target.suffix.lower()

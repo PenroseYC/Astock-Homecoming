@@ -1689,7 +1689,7 @@
           if (hasServer) {
             if (data.run) memRun = data.run;
             if (data.meta) memMeta = Object.assign(defaultMeta(), data.meta);
-            legacySave(RUN_KEY, JSON.stringify(memRun));
+            legacySave(RUN_KEY, JSON.stringify(persistableRun(memRun)));
             legacySave(META_KEY, JSON.stringify(memMeta));
             return;
           }
@@ -1709,7 +1709,7 @@
       fetch(SAVE_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ run: memRun, meta: memMeta })
+        body: JSON.stringify({ run: persistableRun(memRun), meta: memMeta })
       }).catch(() => {});
     } catch (e) { /* ignore */ }
   }
@@ -1733,9 +1733,22 @@
     saveMeta(meta);
     return meta;
   }
+  // v3.0.2 存档瘦身：snapshot（~340 只实时快照）与 universe（~300 股名单）均为
+  // 运行时可重建数据（启动拉 /api/market 与 /api/universe 即恢复），不写入存档。
+  // 每 20s 行情轮询都 saveRun 一次——不剔除的话序列化体积数百 KB × localStorage +
+  // POST 双通道写盘。浅拷贝剔除，不动内存中的 state。
+  const NON_PERSIST_KEYS = { snapshot: true, universe: true };
+  function persistableRun(state) {
+    if (!state || typeof state !== 'object') return state;
+    const out = {};
+    for (const k of Object.keys(state)) {
+      if (!NON_PERSIST_KEYS[k]) out[k] = state[k];
+    }
+    return out;
+  }
   function saveRun(state) {
     memRun = state;
-    legacySave(RUN_KEY, JSON.stringify(state));
+    legacySave(RUN_KEY, JSON.stringify(persistableRun(state)));
     schedulePersist();
   }
   function loadRun() {

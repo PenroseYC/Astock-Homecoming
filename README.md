@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/Node-18%2B-green.svg)](https://nodejs.org/)
-[![Release](https://img.shields.io/badge/release-v2.2.1-orange.svg)](https://github.com/PenroseYC/Astock-Homecoming/releases)
+[![Release](https://img.shields.io/badge/release-v3.0.2-orange.svg)](https://github.com/PenroseYC/Astock-Homecoming/releases)
 
 </div>
 
@@ -58,6 +58,15 @@
 </div>
 
 ---
+
+## 🆕 v3.0.x 版本说明（2026-12-31）
+
+- 🛡 **v3.0.2 安全加固**：服务端三层防线——Host 白名单（防 DNS rebinding）、Origin 白名单（防跨域读取存档）、静态服务白名单（密钥与存档文件不再可被下载）。**默认仅允许本机访问**，局域网/VPS 部署需放宽白名单。
+- ⚡ **v3.0.2 性能**：存档瘦身（实时快照/股票名单不再写盘，每 20s 轮询不再序列化数百 KB）；data.js 解析进程内缓存；服务端缓存统一 400 条 FIFO 淘汰。
+- 🧯 **v2.7.0 军师强制离场**：价格止损/止盈（默认关闭，风控面板可开），结算即检、急跌不等调仓日、回测逐日检查；调仓事后 5/10/20 日表现打分。
+- 📊 **v2.8.0 回测基准与滑点**：回测可对比上证/沪深300/科创50/创业板指/中证1000 基准并叠加虚线，超额收益直减；0.1%~0.5% 滑点建模。登录奖励弹窗 + 连续登录 🔥 + 距季度休整进度。
+- 📅 **v2.9.0 战报回顾 + 魔王阶段日程**：历史结算逐日回看；按近 5 日均值推演未来 5 日魔王狂暴/终局切换点。
+- ⚔️ **v3.0.0 收官**：装备槽（市值 Top4，紫金齐装 +1%）+ 连胜天赋里程碑；战术预设 3 槽 + 声望经济一览；曲线抽稀性能优化；CDP 真实浏览器冒烟入库；重大回归修复（else-if 委托链断裂）。
 
 ## 🆕 v2.6 版本亮点（2026-12-31）
 
@@ -179,9 +188,9 @@ docker compose up -d
 - 🔬 **贡献归因**：战报里把军师自动调仓的盈亏从总净值变化中拆出来，和手动交易分开算。
 - ⚙️ **参数与风控**：持仓只数 / 单只上限 / 单次换手（±20% 内可调）+ 板块集中度上限 + 流动性门槛。
 - 📄 **复盘报告**：一键导出 Markdown。
-- 🧯 **自动保护**：净值跌破清盘线 0.70 自动暂停托管；已结算交易日拒绝调仓；参数核心逻辑锁定防过拟合。
+- 🧯 **自动保护**：净值跌破清盘线 0.70 自动暂停托管；**价格止损/止盈强制离场**（默认关闭，风控面板可开）；已结算交易日拒绝调仓；参数核心逻辑锁定防过拟合。
 
-**诚实说明**：回测是历史模拟，不含滑点与成交量约束，也不接指数基准做超额收益对比；军师不预测未来，因子会衰减，样本内好看 ≠ 未来赚钱。回测里 PE/PB 因子不可用（缺历史估值数据），价值类模板在回测中会自动降级。
+**诚实说明**：回测是历史模拟，不含成交量约束；支持**基准超额对比**（上证/沪深300/科创50/创业板指/中证1000）与 **0.1%~0.5% 滑点建模**（v2.8.0），军师不预测未来，因子会衰减，样本内好看 ≠ 未来赚钱。回测里 PE/PB 因子不可用（缺历史估值数据），价值类模板在回测中会自动降级。
 
 ### 行情会呼吸，角色会说话
 
@@ -255,16 +264,21 @@ node tests/indicators.test.js     # 15 项技术指标纯函数用例
 # 军师自动驾驶
 node tests/factors.test.js        # 69 项横截面因子库用例
 node tests/autoPilot.test.js      # 104 项军师模板 / 选股 / 权重 / 调仓规划 / 板块封顶 / 流动性用例
-node tests/autoPilotBacktest.test.js  # 53 项回测用例（含「无未来函数」陷阱验证）
+node tests/autoPilotBacktest.test.js  # 66 项回测用例（含「无未来函数」陷阱验证）
 node tests/autoPilotEngine.test.js    # 18 项引擎集成（真实 tradeBuy/tradeSell 落盘、T+1、迁移）
+node tests/autoPilotProtective.test.js  # 55 项强制离场（止损/止盈）与事后打分用例
 node tests/autoPilotUi.test.js    # 14 项军师面板交互
 
-# 全应用渲染冒烟 + 跨语言一致性
+# 全应用渲染冒烟 + 跨语言一致性 + 回顾/日程
 node tests/uiSmoke.test.js        # 40 项：空存档/招募/交易/各弹窗/侦察兵/鉴宝/K线/结算/终局/旧存档
+node tests/calendarReplay.test.js # 32 项：战报回顾与魔王阶段日程推演
 python tests/factor_parity.py     # 36 项：JS 与 Python 因子公式逐项比对（容差 1e-6）
+
+# 真实浏览器冒烟（需 Edge/Chrome headless + 隔离端口）
+node tests/cdpSmoke.js            # 17 项：招募→买茅台→装备栏→结算→回顾→日程→预设→总览→零报错
 ```
 
-合计 **377 项断言**。CI 工作流（`.github/workflows/ci.yml`）自动执行全部语法检查、测试与密钥扫描。
+合计 **494 项断言**。CI 工作流（`.github/workflows/ci.yml`）自动执行全部语法检查、测试与密钥扫描。
 
 ## 📡 快讯频道（MCP 接入）
 

@@ -568,3 +568,40 @@
 - 全量 13 套件全绿（含 cdpSmoke 17 项真实浏览器断言）；`node --check` 全 JS + `py_compile` 通过。
 - 隔离环境试运行：server 8799 全 API 探活——health/market/calendar/universe/constituents/sectors/history/save/quotes/search（编码后）/index/静态 全部 200，腾讯主源 ok（quoteTime 实时推进）。
 - 试运行中发现并解决：验收隔离环境 python 缺 numpy（`/api/indicators` 500）——`python -m pip install numpy` 后恢复；前端另有本地降级兜底，用户侧不受影响。
+
+## 2026-12-31 · v3.0.1 稳定性审查修复（已提交 c6fc165）
+
+**背景**：v3.0.0 收官后的稳定性审查轮次。资源版本不变（`?v=2.13`，SW network-first 首刷即生效）。
+
+- `js/main.js`：注册 `unhandledrejection` / `error` **全局错误兜底**——委托链/轮询等任何静默失败统一 console 留痕 + 节流 toast，修复「点了没反应无从排查」。
+- `js/market.js`：`HISTORY_CACHE` / `IND_CACHE` / `FACTOR_CACHE` 加 `trimCache` 上限（>150 清最早一半），防长会话内存无限增长。
+- 审查结论：click 委托链结构健康（47 处 `if+return` 等价 else-if，无害）；server 侧 daemon 线程、磁盘写入、限速锁均已就绪。
+- 全量 13 套件全绿（含 CDP 17 项）。
+
+## 2026-12-31 · v3.0.2 性能与安全加固（本次更新）
+
+**目标**：存档瘦身 + 服务端缓存治理 + 本机访问安全白名单三件套。资源版本不变（`?v=2.13`），SW 缓存升 `battlestock-v3.0.2`。
+
+**存档瘦身**（`js/engine.js`）：
+- 新增 `persistableRun()`：`state.snapshot`（~340 只实时快照）与 `state.universe`（~300 股名单）均为**运行时可重建数据**（启动拉 `/api/market` 与 `/api/universe` 即恢复），不写入存档；浅拷贝剔除，不动内存 state。此前每 20s 行情轮询触发的 saveRun 都把数百 KB 序列化进 localStorage + POST 双通道写盘。
+
+**服务端性能**（`server.py`）：
+- data.js 全文读取 + 双正则解析是每请求最重的固定开销（侦察兵/回测批量扫描放大）：新增 `_data_js_parsed()` **进程内缓存**（按 mtime 失效），`load_stock_codes()` 与 `sector_stocks()` 共用，缓存后每请求零 IO。
+- hs300/自选股合并段 **60 秒节流**——save.json 被前端每 20s 重写，不能跟 mtime 走；60s 内自选股变更延迟可接受（`/api/history` 与 `/api/indicators` 对任意 A 股有 `code_to_secid` 兜底，不受此延迟影响）。
+- 进程内缓存**条目上限治理**：`fetch_json` / `fetch_text` / `fetch_news` / `api_factors` 的 CACHE 统一 400 条 FIFO 半数淘汰（`_trim_cache`，与前端 market.js 同策略）——K 线 URL 按 code×limit×fqt 组合累积，批量扫描一天可达数千条目（每条几十 KB），无淘汰会长期占用数百 MB。
+
+**安全加固**（`server.py`，三层防线）：
+1. **Host 白名单**（防 DNS rebinding）：仅接受 `127.0.0.1 / localhost / [::1]:PORT`，其余 Host 直接 403；`do_GET` / `do_POST` / `do_OPTIONS` 全量接入。
+2. **Origin 白名单**（防跨域读取）：CORS `Allow-Origin` 只对本机同源与 `file://`（Origin: null）下发，其余网页的跨域读取被浏览器拦截——防止任意网页窃取本机存档与行情。
+3. **静态服务白名单**（修复重大漏洞）：此前整个根目录可被浏览器直接 GET——`config.local.json`（金十密钥）与 `data/save.json`（存档）都能被下载，而 file:// 页面恰在 Origin 白名单内，等于任何下载打开的 HTML 都能偷走密钥。现只暴露 `css/js/assets/docs` 四目录 + 根目录白名单文件（index.html / manifest.json / sw.js / favicon.ico / robots.txt），其余一律 403。
+- 附带：POST `/api/save` 错误细化——非法 JSON 返回 400（原来混在 500）。
+
+**前端防御**（`js/factors.js` + `js/ui.js`）：
+- `validKlines` 对非数组输入一律按空数据处理，避免链路误传缓存键字符串时抛 TypeError。
+- 回测面板缓存键独立 `panelKey` 字段，面板对象保持纯净（仅 code → klines[]）——修复 `_key` 混进面板对象后，回测/选股遍历 `Object.keys` 把字符串当 K 线处理而崩溃的隐患。
+
+**SW 修复**（`sw.js`）：预缓存 URL 统一带 `?v=2.13` 参数，与 index.html 实际引用对齐——带参与不带参是不同缓存条目，旧列表预缓存的资源永远不会命中（白拉一遍流量）。
+
+**版本信息**：`manifest.json` 新增 `version` 字段并同步为 **3.0.2**（PWA 更新检测需要）；README Release 徽章 v2.2.1 → **v3.0.2**。
+
+**验证**：16 个 JS `node --check` + `py_compile` 全通过；测试矩阵 13 套件全绿——engine 15 + strategies 13 + indicators 15 + factors 69 + autoPilot 104 + backtest 66 + engine集成 18 + protective 55 + UI 14 + uiSmoke 40 + calendarReplay 32 + factor_parity 36 = **477 断言**（另 CDP 真实浏览器 17 项随 v3.0.0 入库，合计 494）。
