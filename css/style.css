@@ -921,8 +921,8 @@ input[type="number"] { width: 68px; }
 /* ============ v4.0 历练系统（trial-* 命名空间） ============ */
 .trial-mask { z-index: 90; }
 .trial-panel { max-width: 1100px; }
-/* 面板头图：横幅经 --trial-head-bg 注入，上覆深色渐变保证文字可读；缺图只剩渐变 */
-.trial-head { flex-wrap: wrap; gap: 8px; background-color: #2b1a10; background-image: linear-gradient(90deg, rgba(43,26,16,.55), rgba(43,26,16,.85)), var(--trial-head-bg, none); background-size: cover; background-position: center 35%; border-radius: 14px 14px 0 0; color: #fff8e1; }
+/* 面板头图：横幅经 --trial-head-bg 注入；取「城门 + 冒险者」段，两端深色遮罩保证标题/货币可读，中段露出塔身；缺图只剩深色 */
+.trial-head { flex-wrap: wrap; gap: 8px; min-height: 84px; padding: 10px 16px; background-color: #2b1a10; background-image: linear-gradient(90deg, rgba(43,26,16,.82) 0%, rgba(43,26,16,.35) 50%, rgba(43,26,16,.7) 100%), var(--trial-head-bg, none); background-size: cover; background-position: center 72%; border-radius: 14px 14px 0 0; color: #fff8e1; }
 .trial-head h2 { margin: 0; font-size: 19px; text-shadow: 0 1px 0 #000; }
 .trial-currency { display: flex; gap: 10px; font-size: 13px; font-weight: 800; color: #fff8e1; text-shadow: 0 1px 0 #5b3315; margin-left: auto; }
 .btn-ico { width: 22px; height: 22px; vertical-align: -5px; margin-right: 2px; }
