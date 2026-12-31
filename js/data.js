@@ -28,17 +28,10 @@
     memberDamagePerPP: 100,      // 团队每跑输指数 1 个百分点 → 每名出战队员扣血点数
     bossHpGrowthPerChapter: 0.16,
     reviveNav: 0.8500,           // 休整后重新募资的起点净值
-    maxLevel: 500,               // 等级上限 500（娱乐向长线养成）
-    xpBase: 25,                  // 升到下一级所需经验 = 当前等级 × xpBase
-    xpDailyBase: 10,             // 每日结算保底经验（娱乐向：出战即得，不依赖战胜）
-    xpCurveSoftCap: 50,          // 经验曲线软上限等级：超过后每级所需经验固定为 xpBase × xpCurveSoftCap，防止后期 25 万 XP 一级
-    talentEveryLevels: 5,        // 每 5 级获得 1 点队员天赋（配合 500 级：满级 100 点）
+    maxLevel: 500,               // 等级上限 500（原主线等级，现由历练系统驱动）
     captainDmgBonus: 0.10,       // 队长输出加成
     hotSectorBonus: 0.06,        // 持有快讯热点板块的输出加成
     techMaxLevel: 3,
-    talentEveryLevels: 2,        // 每升 2 级获得 1 点队员天赋
-    talentMaxLevel: 3,           // 单条天赋最高 3 级
-    talentRespecCost: 5,         // 重置天赋消耗的声望
     healCapPerDay: 0.0090,       // 牧师祷言单日全队回复上限
     proxyBase: 'http://127.0.0.1:8765'
   };
@@ -64,15 +57,8 @@
     { id: 'channel', name: '交易通道', icon: '⚡', desc: '每级全队交易手续费 -12%', perLevel: 0.12, baseCost: 10, stepCost: 8 }
   ];
 
-  // 队员天赋：升级获得天赋点，按分支自由加点（影响输出/战损/佣金）
-  const TALENTS = [
-    { id: 'dmg', name: '进攻天赋', icon: '⚔️', desc: '每级该队员输出 +4%', perLevel: 0.04 },
-    { id: 'guard', name: '风控天赋', icon: '🛡️', desc: '每级该队员承受战损 -5%', perLevel: 0.05 },
-    { id: 'fee', name: '交易天赋', icon: '💹', desc: '每级该队员佣金 -8%（印花税不减）', perLevel: 0.08 }
-  ];
-
-  // B5 连胜里程碑：达到连胜数奖励 1 点天赋点（一次性、永久保留）
-  const STREAK_TALENT_MILESTONES = [3, 7, 14, 30];
+  // B5 连胜里程碑：达到连胜数奖励历练补给箱（金币+强化石；v4.0 起替代旧天赋点）
+  const STREAK_SUPPLY_MILESTONES = [3, 7, 14, 30];
 
   // 称号阶梯：每 20 级一个称号，色彩从青涩到传说（engine 按 minLevel 取最高一档）
   // tier 用于 UI 分色：0 青铜 1 白银 2 黄金 3 铂金 4 钻石 5 星耀 6 王者 7 传说
@@ -370,7 +356,7 @@
 
   return {
     CONFIG, BOSSES, CLASSES, STOCKS, SECTORS, BOARD_LIMIT, BOARD_LABEL,
-    TACTICS, ACHIEVEMENTS, STANCES, FORMATIONS, TECHS, TALENTS, TITLES,
-    WEEKLY_BOSS_POOL, DEFAULT_BOSSES, SECTOR_BOSSES, STREAK_TALENT_MILESTONES
+    TACTICS, ACHIEVEMENTS, STANCES, FORMATIONS, TECHS, TITLES,
+    WEEKLY_BOSS_POOL, DEFAULT_BOSSES, SECTOR_BOSSES, STREAK_SUPPLY_MILESTONES
   };
 });

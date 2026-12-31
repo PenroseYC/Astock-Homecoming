@@ -13,14 +13,22 @@
     const mode = M.getMode();
     const prevLogin = (state && state.lastLoginDate) || E.localDateKey(new Date());
     const prevTotalDays = (state && state.totalSettledDays) || 0;
+    // v4.0.0 历练系统：跨周目继承队员与历练进度（Trial.carryOverRoster，§7.6）
+    const prev = state;
     state = E.createGame({ chapter: chapter || 1, mode });
     state.lastLoginDate = prevLogin; // 重开周目不重复发放当日登录声望
     state.totalSettledDays = prevTotalDays; // 累计交易日跨周目保留（每 14 天全员回满血）
+    if (prev && prev.members && prev.members.length && root.TrialEngine) {
+      root.TrialEngine.carryOverRoster(prev, state, {
+        emptyAutoPilot: () => (root.AutoPilot && root.AutoPilot.emptyAutoPilot
+          ? root.AutoPilot.emptyAutoPilot() : { enabled: false })
+      });
+    }
     state.committed = false;
     E.clearRun();
     E.saveRun(state);
     selectedReset();
-    UI.toast('第 ' + state.chapter + ' 周目开启！先招募你的第一位队员吧。');
+    UI.toast('第 ' + state.chapter + ' 周目开启！队员与历练进度已继承。');
     refreshSnapshot(false);
   }
 
@@ -159,6 +167,18 @@
         }
       }
     });
+
+    // v4.0.0-alpha 历练系统：初始化 TrialUI（独立面板，不进三栏）
+    if (root.TrialUI) {
+      root.TrialUI.init({
+        getState: () => state,
+        onChange: () => { E.saveRun(state); },
+        sfx: name => { if (root.GameSFX) root.GameSFX.play(name); },
+        toast: msg => UI.toast(msg)
+      });
+      root.TrialUI.bindTopbar();
+    }
+
     // S4 PWA：注册 Service Worker（仅 http/https 环境）
     if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
       const hadController = !!navigator.serviceWorker.controller;

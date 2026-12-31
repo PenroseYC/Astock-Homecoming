@@ -207,7 +207,32 @@ async function main() {
     ok((await evalJson(`!!document.querySelector('[data-act="trade-day-filter"]')`)) === true, '流水交易日筛选下拉（B8）');
     await clickAndWait('#btn-portfolio-close', 400);
 
-    // 13) 全程零 JS 报错
+    // 13) v4.1 历练系统：打开面板 → 挑战第 1 层 → 切页签 → 关闭（PLAN_Trial §10.3 新增 2 项）
+    ok((await evalJson(`!!document.getElementById('btn-trial')`)) === true, '顶栏「⚔️ 历练」入口存在');
+    await clickAndWait('#btn-trial', 600);
+    ok((await evalJson(`!!document.getElementById('trial-modal') && document.querySelectorAll('.trial-unit.ally').length >= 1`)) === true,
+      '历练面板打开且出战队员上舞台');
+    await clickAndWait('[data-trial="start"]', 6500);
+    const trialState = await evalJson(`(() => {
+      const s = window.__battlestock_dbg && window.__battlestock_dbg();
+      const st = s || (window.GameUI && null);
+      return JSON.stringify({
+        modal: !!document.getElementById('trial-modal'),
+        status: (document.getElementById('trial-status') || {}).textContent || '',
+        enemyDead: document.querySelectorAll('.trial-unit.enemy.dead').length,
+        allies: document.querySelectorAll('.trial-unit.ally').length
+      });
+    })()`);
+    ok((await evalJson(`document.querySelectorAll('.trial-unit.enemy.dead').length >= 1 || /胜利|通关|首通/.test((document.getElementById('trial-status')||{}).textContent||'')`)) === true,
+      '历练：第 1 层战斗结束（敌方倒地或状态提示胜利）', trialState);
+    await clickAndWait('[data-trial="tab"][data-tab="equip"]', 400);
+    ok((await evalJson(`!!document.querySelector('.trial-bag')`)) === true, '历练：装备页签可切换');
+    await clickAndWait('[data-trial="tab"][data-tab="attr"]', 400);
+    ok((await evalJson(`/属性点/.test(document.getElementById('trial-body').textContent)`)) === true, '历练：属性页签可切换');
+    await clickAndWait('[data-trial="close"]', 400);
+    ok((await evalJson(`!document.getElementById('trial-modal')`)) === true, '历练：面板关闭即移除');
+
+    // 14) 全程零 JS 报错
     ok(consoleErrors.length === 0, '全程零 JS 报错', consoleErrors.slice(0, 3).join(' | '));
 
   } finally {

@@ -192,10 +192,10 @@ function recruit(st, name, classId) {
   assert.ok(r.ok, r.msg);
   assert.strictEqual(r.report.formation, 'spear');
   assert.ok(r.report.synergies.length >= 2, '应激活阵型/队长等羁绊');
-  assert.ok(a.daysFought === 1 && a.xp > 0);
+  assert.ok(a.daysFought === 1 && a.xp === 0, 'Phase 0: 结算不再发经验，等级/经验由历练系统驱动');
   E.saveRun(st);
   assert.ok(E.loadRun().members[0].name === 'renamed_牛');
-  console.log('✓ 重命名 / 姿态 / 阵型 / 队长 / 公会科技 / 经验升级');
+  console.log('✓ 重命名 / 姿态 / 阵型 / 队长 / 公会科技（结算不再发经验）');
 }
 
 // 8. 组合查看器：持仓合并、板块暴露、交易流水、CSV、收益曲线

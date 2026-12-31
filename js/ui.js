@@ -1879,7 +1879,6 @@
       const lossStr = m.warLoss >= 0 ? ('战损 -' + m.warLoss.toFixed(4)) : ('战意 +' + Math.abs(m.warLoss).toFixed(4));
       const st = E.stanceById(m.stance);
       const lv = m.level || 1;
-      const xpNeed = lv * C.xpBase;
       const isCaptain = state.captainId === m.id && m.active && !dead;
       const winRate = m.daysFought ? Math.round((m.wins || 0) / m.daysFought * 100) : 0;
       return `<div class="hero-slot ${selected ? 'selected' : ''} ${dead ? 'ko' : ''}" data-act="select-member" data-id="${m.id}">
@@ -1892,7 +1891,6 @@
               <button class="icon-btn" data-act="open-rename" data-id="${m.id}" title="重命名队员">✏️</button>
             </div>
             <div class="hero-job">Lv.${lv} <span class="title-tag t${E.titleOf(m).tier}">${E.titleOf(m).icon} ${esc(E.titleOf(m).name)}</span> · ${cls.icon} ${esc(cls.name)}</div>
-            <div class="hero-job">${st.icon} ${esc(st.name)} · ${esc(cls.passiveName)}</div>
           </div>
         </div>
         <div class="hp-label" style="margin:6px 0 2px"><span>❤️ 队员血量</span><b>${hpNow} / ${C.memberMaxHp}</b></div>
@@ -1901,8 +1899,7 @@
         ${hpBar(clamp((m.accountNav - C.liquidationNav) / (1.3 - C.liquidationNav), 0, 1), 'hero' + (m.accountNav <= 0.8 ? ' low' : ''))}
         <div class="hero-money"><span>组合净值 / 折算</span><span>${nav(m.accountNav)} · ${money(value)}</span></div>
         <div class="hero-pos">${E.positionsOf(m).length} 只持仓 · 现金 ${money(m.cash)}${m.warLoss ? ' · ' + lossStr : ''}</div>
-        <div class="hero-pos">胜率 ${winRate}% · 连胜 ${m.streak || 0} · 输出 ${(m.totalDmg || 0).toFixed(1)}万 · 经验 ${m.xp || 0}/${xpNeed}</div>
-        ${E.talentPointsOf(m) > 0 ? `<div class="hero-pos"><span class="tag gold">🎖️ ${E.talentPointsOf(m)} 点天赋可分配</span></div>` : ''}
+        <div class="hero-pos">胜率 ${winRate}% · 连胜 ${m.streak || 0} · 输出 ${(m.totalDmg || 0).toFixed(1)}万</div>
         ${dead
           ? `<div style="margin-top:6px"><button class="btn btn-mini" data-act="revive" data-id="${m.id}" ${state.renown < 20 ? 'disabled' : ''}>♻️ 重新募资（20声望）</button></div>`
           : `<div class="hero-actions">
@@ -1915,34 +1912,6 @@
     }).join('');
 
     return header + `<div class="squad-grid" style="max-height:660px;overflow:auto">${cards}</div>`;
-  }
-
-  function talentHTML(state, m) {
-    const pts = E.talentPointsOf(m);
-    const tl = m.talents || {};
-    // B5 连胜里程碑进度（一次性天赋点奖励）
-    const msList = D.STREAK_TALENT_MILESTONES || [3, 7, 14, 30];
-    const got = Array.isArray(m.streakTalents) ? m.streakTalents : [];
-    const msChips = msList.map(k => got.includes(k)
-      ? `<span class="tag gold">✅ ${k}连胜 +1</span>`
-      : `<span class="muted" style="font-size:10px;border:1px dashed #c8a978;border-radius:6px;padding:1px 6px">${k}连胜</span>`).join(' ');
-    return `<div class="talent-bar">
-      <div class="talent-head"><span>🎖️ 队员天赋</span>
-        <span class="tag ${pts ? 'gold' : ''}">可分配 ${pts} 点</span>
-        <button class="btn btn-mini" data-act="respec" data-id="${m.id}"
-          ${pts === 0 && !Object.values(tl).some(v => v > 0) || state.renown < C.talentRespecCost ? 'disabled' : ''}>
-          ↺ 重置（${C.talentRespecCost}声望）</button>
-      </div>
-      <div class="talent-list">${D.TALENTS.map(t => {
-        const lv = tl[t.id] || 0;
-        return `<button class="talent-btn ${lv ? 'active' : ''}" data-act="talent" data-id="${m.id}"
-          data-branch="${t.id}" title="${esc(t.desc)}"
-          ${pts <= 0 || lv >= C.talentMaxLevel ? 'disabled' : ''}>
-          <span>${t.icon} ${esc(t.name)} <b>${lv}/${C.talentMaxLevel}</b></span><small>${esc(t.desc)}</small>
-        </button>`;
-      }).join('')}</div>
-      <div class="muted" style="font-size:11px;margin-top:5px">🔥 连胜里程碑（当前连胜 <b>${m.streak || 0}</b> · 最佳 ${m.bestStreak || 0}）：${msChips}</div>
-    </div>`;
   }
 
   // v2.10 B5 装备栏：持仓市值 Top4 自动映射槽位，紫金齐装输出 +1%
@@ -2647,7 +2616,6 @@
         data-act="stance" data-id="${m.id}" data-stance="${st.id}"
         title="${esc(st.desc)}" ${state.phase !== 'trade' ? 'disabled' : ''}>${st.icon} ${esc(st.name)}</button>`).join('')}</div>
     ${equipHTML(state, m)}
-    ${talentHTML(state, m)}
     <div class="subhead"><span>📈 战斗力净值曲线</span><span class="muted">折算资金 ${money(m.powerNav * C.capitalPerMember)}</span></div>
     ${navSparkline(state, m.id)}`;
 
@@ -2870,10 +2838,8 @@
               ${r.mults && r.mults.setBonus >= 2 ? `<br>${r.mults.setBonus}件套` : ''}
               ${r.mults && r.mults.blessed ? `<br>🍀抄底×${r.mults.blessed}` : ''}
               ${r.mults && r.mults.gradePenalty ? `<br>⚠️D级×${r.mults.gradePenalty}` : ''}</td>
-            <td><b>${nav(r.afterPowerNav)}</b>${r.hpAfter != null ? `<br><span class="code">❤️ HP ${r.hpAfter}</span>` : ''}${r.healReceived ? `<br><span class="code pnl-up">回血 +${r.healReceived} HP</span>` : ''}
-              ${r.levelUp ? `<br><span class="code pnl-up">⬆ Lv.${r.level} (+${r.xpGained}XP)</span>` : ''}</td>
-            <td>${r.liquidated ? '<span class="tag bad">清盘</span>' : (r.revived ? '<span class="tag good">圣光复活</span>' : '')}
-              ${r.talentPoints ? `<br><span class="tag gold">${r.talentPoints}天赋点</span>` : ''}</td>
+            <td><b>${nav(r.afterPowerNav)}</b>${r.hpAfter != null ? `<br><span class="code">❤️ HP ${r.hpAfter}</span>` : ''}${r.healReceived ? `<br><span class="code pnl-up">回血 +${r.healReceived} HP</span>` : ''}</td>
+            <td>${r.liquidated ? '<span class="tag bad">清盘</span>' : (r.revived ? '<span class="tag good">圣光复活</span>' : '')}</td>
           </tr>`).join('')}</tbody>
         </table></div>
       </div>
@@ -2964,10 +2930,9 @@
               <td>🧑‍🤝‍🧑 招募队员</td><td>${C.recruitCost}</td><td>每名队员独立 100 万账户</td></tr>
             <tr><td>🏛️ 公会科技升级</td><td>${D.TECHS.map(t => t.baseCost).join('/')} 起</td><td>每级 +${D.TECHS[0].stepCost || '递增'} 声望（投研/风控/通道各 3 级）</td></tr>
             <tr><td>💰 清盘重新募资</td><td>20</td><td>满血 10000 复活、净值回归 1.0000</td></tr>
-            <tr><td>↺ 重置队员天赋</td><td>${C.talentRespecCost}</td><td>返还全部已分配点数；连胜奖励点不收回</td></tr>
           </tbody>
         </table></div>
-        <p class="muted">战术预设（⚡ 公会作战室）不消耗声望；连胜里程碑（3/7/14/30）奖励的天赋点为军功嘉奖，同样免费。</p>
+        <p class="muted">战术预设（⚡ 公会作战室）不消耗声望；连胜里程碑（3/7/14/30）奖励的补给箱为军功嘉奖，同样免费。</p>
       </div>
       <div class="codex-section"><h3>五、组合查看器（📊 组合总览）</h3>
         <p>顶部「组合总览」汇总全团资产、折算总战斗力、跨队员合并持仓与板块暴露、净值 vs 双指数收益曲线、累计胜率/回撤/手续费和交易流水，并可一键导出<b>持仓 CSV / 交易流水 CSV</b>。花名册上方实时显示仓位比例与前五大板块暴露。</p>
@@ -3535,8 +3500,6 @@
         res = E.saveTacticPreset(state, slot, name);
       }
       else if (act === 'preset-apply') { res = E.applyTacticPreset(state, Number(el.getAttribute('data-slot'))); }
-      else if (act === 'talent') { res = E.upgradeTalent(state, id, el.getAttribute('data-branch')); if (res.ok) sfx('levelup'); }
-      else if (act === 'respec') { res = E.respecTalents(state, id); }
       else if (act === 'auto-selected') { res = E.autoBuild(state, selectedMemberId); }
       else if (act === 'buy') {
         const code = document.getElementById('buy-code').value;

@@ -6,10 +6,13 @@
   const AP = (typeof module === 'object' && module.exports)
     ? require('./autoPilot.js')
     : root.AutoPilot;
-  const api = factory(Data, AP);
+  const Trial = (typeof module === 'object' && module.exports)
+    ? require('./trial.js')
+    : root.TrialEngine;
+  const api = factory(Data, AP, Trial);
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.BattleStock = api;
-})(typeof self !== 'undefined' ? self : this, function (D, AP) {
+})(typeof self !== 'undefined' ? self : this, function (D, AP, Trial) {
   'use strict';
 
   const C = D.CONFIG;
@@ -201,36 +204,10 @@
     }
     return out;
   }
-  function xpNeeded(level) {
-    // 前 xpCurveSoftCap 级线性递增，之后固定在软上限值，避免 500 级出现 12500 XP 一级的天文数字
-    const capped = Math.min(level, C.xpCurveSoftCap || 50);
-    return capped * C.xpBase;
-  }
-  function grantXp(member, amount) {
-    member.xp = (member.xp || 0) + amount;
-    let up = 0;
-    while (member.level < C.maxLevel && member.xp >= xpNeeded(member.level)) {
-      member.xp -= xpNeeded(member.level);
-      member.level++;
-      up++;
-    }
-    if (member.level >= C.maxLevel) member.xp = 0;
-    return up;
-  }
-  function talentPointsOf(m) {
-    const t = m.talents || {};
-    const spent = (t.dmg || 0) + (t.guard || 0) + (t.fee || 0);
-    // B5 连胜里程碑奖励（3/7/14/30 连胜各 +1，一次性、永久保留、重置天赋不收回）
-    const streakPts = Array.isArray(m.streakTalents) ? m.streakTalents.length : 0;
-    return Math.max(0, Math.floor((m.level || 1) / C.talentEveryLevels) - spent + streakPts);
-  }
   function feeMultiplier(state, member) {
     const lv = (state.techs && state.techs.channel) || 0;
     const guild = Math.max(0.4, 1 - lv * (techById('channel') || { perLevel: 0.12 }).perLevel);
-    const talent = member && member.talents
-      ? Math.max(0.6, 1 - (member.talents.fee || 0) * (D.TALENTS.find(x => x.id === 'fee') || { perLevel: 0.08 }).perLevel)
-      : 1;
-    return Math.max(0.4, round4(guild * talent));
+    return Math.max(0.4, round4(guild));
   }
   function priceWithinLimit(s, q) {
     if (!q || !q.price || !q.prevClose) return true;
@@ -281,7 +258,6 @@
       peakPower: 1,
       maxDrawdown: 0,
       hotHits: 0,
-      talents: { dmg: 0, guard: 0, fee: 0 },
       // v2.3 军师自动驾驶（默认关闭，免费基础功能）
       autoPilot: AP ? AP.emptyAutoPilot() : {
         enabled: false, templateId: '', customParams: {}, lastRebalanceDay: -1,
@@ -460,7 +436,6 @@
         fees: 0, peakPower: 1, maxDrawdown: 0, hotHits: 0, warLoss: 0, hp: C.memberMaxHp
       };
       for (const k of Object.keys(def)) if (m[k] == null) m[k] = def[k];
-      m.talents = Object.assign({ dmg: 0, guard: 0, fee: 0 }, m.talents || {});
       if (m.status === 'liquidated') m.hp = 0;
     }
     // v2.2：每日登录声望（老存档从今天开始计）；累计交易日（每 14 天全员回满血）
@@ -501,6 +476,14 @@
           if (m.autoPilot[k] === undefined) m.autoPilot[k] = blank[k];
         }
       }
+      // Phase 0 · 历练系统：摘除等级/天赋乘区，折算旧天赋点
+      delete m.talents;
+      delete m.streakTalents;
+      // m.level / m.xp 保留（原为主线等级，现为历练等级）
+    }
+    // v4.0.0-alpha 历练系统：迁移历练数据
+    if (Trial && typeof Trial.migrate === 'function') {
+      Trial.migrate(s);
     }
     if (typeof s.version !== 'number' || s.version < 2) s.version = 2;
     return s;
@@ -600,31 +583,6 @@
     state.techs[techId] = lv + 1;
     if (lv + 1 >= 2) addAchievement(state, 'tech_up');
     return { ok: true, msg: t.name + ' 升至 Lv.' + (lv + 1) + '，消耗 ' + cost + ' 声望。' };
-  }
-
-  function upgradeTalent(state, memberId, branch) {
-    const m = state.members.find(x => x.id === memberId);
-    if (!m || m.status !== 'active') return { ok: false, msg: '该队员不可分配天赋。' };
-    const t = D.TALENTS.find(x => x.id === branch);
-    if (!t) return { ok: false, msg: '未知天赋分支。' };
-    m.talents = Object.assign({ dmg: 0, guard: 0, fee: 0 }, m.talents || {});
-    if (talentPointsOf(m) <= 0) {
-      return { ok: false, msg: '暂无天赋点，每升 ' + C.talentEveryLevels + ' 级获得 1 点。' };
-    }
-    if ((m.talents[branch] || 0) >= C.talentMaxLevel) return { ok: false, msg: t.name + ' 已满级。' };
-    m.talents[branch]++;
-    if (m.talents[branch] >= C.talentMaxLevel) addAchievement(state, 'talent_master');
-    return { ok: true, msg: m.name + ' 的「' + t.name + '」升至 ' + m.talents[branch]
-      + '/' + C.talentMaxLevel + '，剩余 ' + talentPointsOf(m) + ' 点。' };
-  }
-
-  function respecTalents(state, memberId) {
-    const m = state.members.find(x => x.id === memberId);
-    if (!m || m.status !== 'active') return { ok: false, msg: '该队员不可重置天赋。' };
-    if (state.renown < C.talentRespecCost) return { ok: false, msg: '重置天赋需要 ' + C.talentRespecCost + ' 点声望。' };
-    state.renown -= C.talentRespecCost;
-    m.talents = { dmg: 0, guard: 0, fee: 0 };
-    return { ok: true, msg: m.name + ' 的天赋已全部重置，返还 ' + talentPointsOf(m) + ' 点可分配。' };
   }
 
   function setHotSectors(state, sectors) {
@@ -902,11 +860,8 @@
                          (r.vs.star && r.vs.star.dmg > 0 && report.star < 0))) {
         addAchievement(state, 'cash_attack');
       }
+      // 等级相关成就由历练系统在升级时检查，此处不再处理 level 相关成就
       const m = state.members.find(x => x.id === r.memberId);
-      if (m && (m.level || 1) >= 5) addAchievement(state, 'veteran');
-      if (m && (m.level || 1) >= C.maxLevel) addAchievement(state, 'level_max');
-      if (m && (m.level || 1) >= 100) addAchievement(state, 'level_100');
-      if (m && (m.level || 1) >= 300) addAchievement(state, 'level_300');
       if (m && (m.bestStreak || 0) >= 3) addAchievement(state, 'streak3');
       if (m && (m.bestStreak || 0) >= 7) addAchievement(state, 'streak_7');
       if (m && D.STOCKS.filter(s => m.lots.some(l => l.code === s.code))
@@ -1026,16 +981,8 @@
 
     function memberMults(m, slot) {
       const stance = stanceById(m.stance);
-      const lv = m.level || 1;
-      const tl = m.talents || {};
-      // 500 级长线成长：收益递减——前 50 级快速成长，之后渐缓趋近 +30% 上限
-      // 输出系数：1 + 0.3 × (1 - 1/(1+lv/50))；Lv.1≈1.6%、Lv.50≈15%、Lv.150≈22.5%、Lv.500≈28.8%
-      const lvDmg = 0.3 * (1 - 1 / (1 + lv / 50));
-      const lvTaken = lvDmg * 0.5; // 承伤减免为输出成长的一半，趋近 -14.4%
-      let dmg = teamDmgMul * stance.dmgMul * (1 + lvDmg)
-        * (1 + (tl.dmg || 0) * (D.TALENTS.find(x => x.id === 'dmg') || { perLevel: 0.04 }).perLevel);
-      let taken = teamTakenMul * stance.takenMul * (1 - lvTaken)
-        * Math.max(0.6, 1 - (tl.guard || 0) * (D.TALENTS.find(x => x.id === 'guard') || { perLevel: 0.05 }).perLevel);
+      let dmg = teamDmgMul * stance.dmgMul;
+      let taken = teamTakenMul * stance.takenMul;
       if (formation.id === 'spear' && slot < 2) dmg *= formation.frontDmg;
       if (formation.id === 'spear' && slot >= 2) taken *= formation.backTaken;
       if (captain && captain.id === m.id) dmg *= (1 + C.captainDmgBonus);
@@ -1264,13 +1211,14 @@
         m.wins = (m.wins || 0) + 1;
         m.streak = (m.streak || 0) + 1;
         m.bestStreak = Math.max(m.bestStreak || 0, m.streak);
-        // B5 连胜里程碑：奖励天赋点（一次性、跨清盘/重置永久保留）
-        const milestone = (D.STREAK_TALENT_MILESTONES || [3, 7, 14, 30])
-          .find(k => m.streak === k && !(m.streakTalents || []).includes(k));
+        // B5 连胜里程碑：奖励补给箱（金币 + 强化石，一次性、跨清盘/重置永久保留）
+        const milestone = (D.STREAK_SUPPLY_MILESTONES || [3, 7, 14, 30])
+          .find(k => m.streak === k && !(m.streakSupplies || []).includes(k));
         if (milestone) {
-          m.streakTalents = [...(m.streakTalents || []), milestone];
-          row.talentPoints = (row.talentPoints || 0) + 1;
-          lines.push('🔥 ' + m.name + ' 连胜 ' + milestone + ' 场！军功嘉奖 1 点天赋点（当前可用 ' + talentPointsOf(m) + ' 点）');
+          m.streakSupplies = [...(m.streakSupplies || []), milestone];
+          row.streakSupplyBox = { milestone, coins: milestone * 50000, stones: milestone * 2 };
+          lines.push('🔥 ' + m.name + ' 连胜 ' + milestone + ' 场！军功嘉奖补给箱 × 1（金币 ' + row.streakSupplyBox.coins 
+            + ' + 强化石 ' + row.streakSupplyBox.stones + '）');
         }
       } else {
         m.streak = 0;
@@ -1299,15 +1247,10 @@
         }
       } else {
         row.afterPowerNav = m.powerNav;
-        // 娱乐向保底：每日出战即可获得 10 XP 养成金，剩余部分靠全胜/暴击额外奖励
+        // 娱乐向：每日出战、全胜、暴击即可获得不同奖励，但等级/经验现由历练系统驱动
+        // 此处仅记录战报，不改 level/xp
         const anyCrit = Object.values(row.vs).some(v => v && v.crit);
-        const xp = C.xpDailyBase + (beatAll ? 8 : 0) + (anyCrit ? 5 : 0);
-        const ups = grantXp(m, xp);
-        row.levelUp = ups;
-        row.xpGained = xp;
-        row.talentPoints = talentPointsOf(m);
-        if (ups > 0) lines.push('🎖️ ' + m.name + ' 升至 Lv.' + m.level + '「' + titleOf(m).icon + ' ' + titleOf(m).name + '」，战斗系数提升'
-          + (talentPointsOf(m) > 0 ? '，获得 ' + talentPointsOf(m) + ' 点天赋！' : '！'));
+        // row.levelUp 与 row.xpGained 由历练系统单独计算，此处不赋值
       }
       row.hpAfter = m.hp;
       m.prevAccountNav = m.accountNav;
@@ -2425,8 +2368,8 @@
     C, D, createGame, createMember, renameMember, toggleActive, reviveMember,
     setStance, setFormation, setCaptain, upgradeTech, setHotSectors, techCost,
     saveTacticPreset, applyTacticPreset,
-    upgradeTalent, respecTalents, talentPointsOf, feeMultiplier, priceWithinLimit,
-    titleOf, stanceById, formationById, techById, xpNeeded,
+    feeMultiplier, priceWithinLimit,
+    titleOf, stanceById, formationById, techById,
     refreshNav, accountValue, positionsOf, hasAffinity, sellableQty,
     buyFee, sellFee, tradeBuy, tradeSell, autoBuild,
     chooseTactic, settleDay, nextDay, evaluateAchievements,
