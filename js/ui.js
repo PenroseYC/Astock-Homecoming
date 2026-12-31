@@ -3485,14 +3485,16 @@
         return;
       }
       else if (act === 'tactic') { res = E.chooseTactic(state, id); }
-      // ===== v2.9 战报回顾 =====
-      if (act === 'report-replay') { openReportReplay(state); return; }
-      if (act === 'replay-close') {
+      // ===== v2.9 战报回顾（v2.10 修复：必须是 else-if——独立 if 会把
+      // else-if 链切成两条，前链分支（buy/talent/tech/auto-selected 等）的
+      // 统一尾部（toast/saveRun/render）会被后链兜底 else return 短路）=====
+      else if (act === 'report-replay') { openReportReplay(state); return; }
+      else if (act === 'replay-close') {
         document.getElementById('report-modal').classList.add('hidden');
         return;
       }
-      if (act === 'replay-prev') { openReportReplay(state, replayIdx + 1); return; }
-      if (act === 'replay-next') { openReportReplay(state, replayIdx - 1); return; }
+      else if (act === 'replay-prev') { openReportReplay(state, replayIdx + 1); return; }
+      else if (act === 'replay-next') { openReportReplay(state, replayIdx - 1); return; }
       else if (act === 'settle') {
         // 军师自动驾驶：结算前先按目标权重重平衡（盘前下单，结算按收盘价计账）
         const apDue = state.phase === 'trade' ? await runDueAutoPilots(state) : null;
@@ -3541,12 +3543,12 @@
       }
       else if (act === 'toggle-mute') { toggleMuted(); return; }
       else if (act === 'toggle-lang') { toggleLang(); return; }
-      if (act === 'export-hall') { exportHallCard(state); return; }
-      if (act === 'open-hall') { renderHallModal(state); return; }
-      if (act === 'close-hall') { const m = document.getElementById('hall-modal'); if (m) m.classList.add('hidden'); return; }
-      if (act === 'open-replay') { openReplay(state); return; }
-      if (act === 'replay-close') { replayData = null; const m = document.getElementById('replay-modal'); if (m) m.classList.add('hidden'); return; }
-      if (act === 'replay-next') { replayNext(); return; }
+      else if (act === 'export-hall') { exportHallCard(state); return; }
+      else if (act === 'open-hall') { renderHallModal(state); return; }
+      else if (act === 'close-hall') { const m = document.getElementById('hall-modal'); if (m) m.classList.add('hidden'); return; }
+      else if (act === 'open-replay') { openReplay(state); return; }
+      else if (act === 'replay-close') { replayData = null; const m = document.getElementById('replay-modal'); if (m) m.classList.add('hidden'); return; }
+      else if (act === 'replay-next') { replayNext(); return; }
       if (act === 'replay-buy') {
         const rp = replayData;
         if (!rp) return;
@@ -3604,7 +3606,7 @@
         }
         return;
       }
-      if (act === 'run-scout') { runScout(state); return; }
+      else if (act === 'run-scout') { runScout(state); return; }
       if (act === 'scout-jump') {
         const code = el.getAttribute('data-code');
         if (!code) return;
@@ -3647,10 +3649,11 @@
         }
         return;
       }
-      else return;
+      else { /* 未匹配任何已知 data-act：静默返回，不落盘不重绘 */ }
 
-      if (res && !res.ok) toast(res.msg);
-      else if (res && res.msg) toast(res.msg);
+      if (!res) return;
+      if (!res.ok) toast(res.msg);
+      else if (res.msg) toast(res.msg);
       E.saveRun(state);
       render(state);
     });
