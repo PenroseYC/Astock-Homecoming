@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · i18n 国际化（v1.3 S3）
+/* Astock-Homecoming · i18n 国际化（v1.3 S3）
  * js/i18n.js：T(key) 字典 + data-i18n 属性静态文本替换。
  * 语言切换存 localStorage('battlestock_lang')，默认 zh。
  * 浏览器全局 root.GameI18n；Node require 可用。 */
@@ -12,7 +12,7 @@
   const DICT = {
     zh: {
       // 顶栏
-      'title': '打倒A股大魔王',
+      'title': 'Astock-Homecoming',
       'subtitle': '回本之家 · 每人独立 100 万 · 净值即战斗力 · 跑赢指数就输出，跑输就被锤',
       'hud.day': '已结算 {n} / {max} 交易日',
       'hud.renown': '声望 {n}',

@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 真实A股版界面 */
+/* Astock-Homecoming · 真实A股版界面 */
 (function (root) {
   'use strict';
 
@@ -34,6 +34,7 @@
   let imeComposing = false;     // 中文输入法组字期间禁止重绘，否则 IME 会被掐断
   let pendingRenderState = null; // 组字期间暂存待渲染状态，结束后补渲染
   let lastMarketSig = null;      // 上次行情签名：仅在价格真正变化时触发反应动画
+  let lastBubbleSig = null;      // v3.0.5 上次气泡签名：每轮行情快照（含首次）都弹实时涨跌气泡
   // ===== 军师自动驾驶 =====
   let apLoading = null;          // { memberId, done, total } 正在拉因子面板
   let apSeq = 0;                 // 防竞态序号
@@ -95,6 +96,19 @@
     setTimeout(() => b.classList.add('hide'), 2600);
     setTimeout(() => b.remove(), 3100);
   }
+  // v3.0.5 实时涨跌气泡：数字为主体，大波动追加台词（红涨绿跌）
+  function showQuoteBubble(host, chg, quip) {
+    if (!host || !isFinite(chg)) return;
+    const old = host.querySelector('.quote-bubble');
+    if (old) old.remove();
+    const b = document.createElement('div');
+    b.className = 'quote-bubble ' + (chg >= 0 ? 'up' : 'down') + (Math.abs(chg) >= 3 ? ' strong' : '');
+    b.innerHTML = '<b>' + (chg >= 0 ? '+' : '') + Number(chg).toFixed(2) + '%</b>'
+      + (quip ? '<span>' + esc(quip) + '</span>' : '');
+    host.appendChild(b);
+    setTimeout(() => b.classList.add('hide'), 3600);
+    setTimeout(() => b.remove(), 4100);
+  }
   function injectFX(el, kind, durMs) {
     const html = root.GameFX ? root.GameFX.overlay(kind) : '';
     if (!html) return;
@@ -137,6 +151,34 @@
         p.classList.add('react-' + kind + lvl);
         injectFX(p, kind + lvl, 3400);
         showBubble(p.closest('.boss-card'), pick(QUIPS.boss[kind + lvl]), idx.chgPct);
+      });
+    }
+  }
+
+  // v3.0.5 每轮行情快照的实时气泡：队员=组合实时涨跌幅（相对上一结算净值），
+  // 魔王=对应指数涨跌幅；≥1% 追加台词、≥3% 强化样式、≥5% 最高档台词。
+  // 与 triggerReactions（动画，仅价格变化时触发）互补：气泡含首次加载，休市也能呈现。
+  function showLiveBubbles(state) {
+    const snap = state.snapshot;
+    if (!snap) return;
+    for (const m of state.members) {
+      if (m.status !== 'active') continue;
+      const chg = memberDayChgPct(state, m);
+      if (!isFinite(chg)) continue;
+      const tier = pickTier(chg);
+      const quip = tier ? pick(QUIPS.member[tier > 0 ? 'up' + tier : 'down' + (-tier)]) : '';
+      document.querySelectorAll('.avatar[data-member="' + m.id + '"]').forEach(av => {
+        showQuoteBubble(av.closest('.hero-slot') || av.closest('.hero-detail-head') || av.parentElement, chg, quip);
+      });
+    }
+    for (const b of D.BOSSES) {
+      const idx = snap.indices && snap.indices[b.id];
+      if (!idx || idx.chgPct == null || !isFinite(idx.chgPct)) continue;
+      const tier = pickTier(idx.chgPct);
+      const kind = idx.chgPct > 0 ? 'hurt' : 'smug';
+      const quip = tier ? pick(QUIPS.boss[kind + Math.abs(tier)]) : '';
+      document.querySelectorAll('.boss-portrait[data-boss="' + b.id + '"]').forEach(p => {
+        showQuoteBubble(p.closest('.boss-card') || p.parentElement, idx.chgPct, quip);
       });
     }
   }
@@ -1249,7 +1291,7 @@
     ctx2.fillText('📜 赛季名人堂', 40, 60);
     ctx2.fillStyle = '#f5ead0';
     ctx2.font = '20px "Microsoft YaHei", sans-serif';
-    ctx2.fillText('打倒A股大魔王 · 回本之家', 40, 95);
+    ctx2.fillText('Astock-Homecoming · 回本之家', 40, 95);
     ctx2.font = '16px "Microsoft YaHei", sans-serif';
     ctx2.fillStyle = '#9a8f78';
     ctx2.fillText('第 ' + state.chapter + ' 周目 · 已结算 ' + state.settledCount + ' 交易日', 40, 130);
@@ -2562,7 +2604,9 @@
     const holdings = posList.length ? `<div class="table-wrap"><table>
       <thead><tr><th>股票</th><th>板块</th><th>品阶</th><th>数量</th><th>成本</th><th>现价</th><th>市值</th><th>浮盈 / 走势</th><th>操作</th></tr></thead>
       <tbody>${posList.map(pos => {
-        const s = E.stockByCode(pos.code);
+        // 军师 universe 股票（沪深300成分）不在基础池，需回退快照元数据，否则渲染崩溃
+        const s = (E.stockMetaOf ? E.stockMetaOf(state, pos.code) : E.stockByCode(pos.code))
+          || { code: pos.code, name: pos.code, sector: '其他', board: 'main' };
         const q = state.snapshot && state.snapshot.stocks[pos.code] ? state.snapshot.stocks[pos.code].price : pos.cost;
         const mv = pos.qty * q;
         const profit = mv - pos.cost * pos.qty;
@@ -2967,6 +3011,8 @@
     const sig = marketSig(state);
     if (sig && lastMarketSig && sig !== lastMarketSig) triggerReactions(state);
     if (sig) lastMarketSig = sig;
+    // v3.0.5 实时涨跌气泡：每轮行情快照都展示（含首次加载与休市时段），签名不变不重弹
+    if (sig && sig !== lastBubbleSig) { showLiveBubbles(state); lastBubbleSig = sig; }
   }
 
   // ===== 军师自动驾驶：数据准备与执行 =====
@@ -3481,7 +3527,8 @@
         buyCodeSelected = code;
         const sel = document.getElementById('buy-code');
         if (sel) sel.value = code;
-        toast('已选中 ' + E.stockByCode(code).name);
+        const picked = E.stockMetaOf ? E.stockMetaOf(state, code) : E.stockByCode(code);
+        toast('已选中 ' + (picked ? picked.name : code));
         return;
       }
       else if (act === 'pick-market') {

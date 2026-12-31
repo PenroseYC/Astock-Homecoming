@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 卡通网游风格样式 */
+/* Astock-Homecoming · 卡通网游风格样式 */
 :root {
   --ink: #2b1a10;
   --ink-soft: #5a3d2b;
@@ -317,6 +317,30 @@ body {
 .speech-bubble.good { border-color: #c0392b; color: #c0392b; }
 .speech-bubble.bad { border-color: #177a4b; color: #177a4b; }
 .speech-bubble.hide { opacity: 0; }
+
+/* v3.0.5 实时涨跌气泡：数字为主体 + 大波动追加台词（红涨绿跌） */
+.quote-bubble {
+  position: absolute; left: 50%; top: -14px; transform: translateX(-50%);
+  z-index: 13; padding: 3px 10px; text-align: center; white-space: nowrap;
+  background: #fffdf4; border: 2.5px solid var(--ink); border-radius: 12px;
+  box-shadow: 0 3px 0 rgba(43,26,16,.3); pointer-events: none;
+  animation: bubble-pop .25s cubic-bezier(.34,1.56,.64,1);
+  transition: opacity .4s ease;
+}
+.quote-bubble::after {
+  content: ''; position: absolute; left: 50%; bottom: -7px;
+  width: 12px; height: 12px; background: inherit;
+  border-right: 2.5px solid var(--ink); border-bottom: 2.5px solid var(--ink);
+  transform: translateX(-50%) rotate(45deg);
+}
+.quote-bubble b { display: block; font-size: 15px; font-weight: 900; line-height: 1.15; }
+.quote-bubble span { display: block; font-size: 11px; font-weight: 700; color: var(--ink); margin-top: 1px; }
+.quote-bubble.up { border-color: #c0392b; }
+.quote-bubble.up b { color: #c0392b; }
+.quote-bubble.down { border-color: #177a4b; }
+.quote-bubble.down b { color: #177a4b; }
+.quote-bubble.strong { box-shadow: 0 0 12px rgba(242,182,61,.65), 0 3px 0 rgba(43,26,16,.3); }
+.quote-bubble.hide { opacity: 0; }
 @keyframes bubble-pop {
   0% { transform: translateX(-50%) scale(.4); opacity: 0; }
   100% { transform: translateX(-50%) scale(1); opacity: 1; }

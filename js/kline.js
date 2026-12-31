@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · K线图组件（纯 SVG，无依赖）
+/* Astock-Homecoming · K线图组件（纯 SVG，无依赖）
  * 用法：Kline.render(container, klines, opts) 直接把 SVG 字符串写入容器。
  * opts: { height, showVolume, showMA, candleStick }
  * 数据约定同 js/indicators.js：klines 按时间升序，含 open/close/high/low/volume/date。

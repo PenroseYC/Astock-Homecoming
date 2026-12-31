@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-打倒A股大魔王 · 本地行情代理
+Astock-Homecoming · 本地行情代理
 
 启动：python server.py
 默认监听 http://127.0.0.1:8765 ，浏览器直接打开同目录 index.html 即可。
@@ -1865,7 +1865,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     DISK_CACHE.mkdir(parents=True, exist_ok=True)
-    log("打倒A股大魔王 · 本地行情代理已启动: http://127.0.0.1:%d" % PORT)
+    log("Astock-Homecoming · 本地行情代理已启动: http://127.0.0.1:%d" % PORT)
     log("股票池 %d 只，指数 2 个；主源腾讯证券（缓存 %d 秒），浏览器打开 index.html 即可连接。"
         % (len(load_stock_codes()), QUOTE_TTL))
     warm_industry_map_in_background()   # 后台预热行业/板块映射（失败不影响任何功能）

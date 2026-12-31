@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 战报分享卡（Canvas 生成 PNG）
+/* Astock-Homecoming · 战报分享卡（Canvas 生成 PNG）
  * 结算弹窗「📸 生成分享卡」→ 1024×576 深色卡：双魔王血条对比 + 出战队员立绘
  * 缩略 + 当日 TOP1 输出 + 金句 + 仓库水印。点击下载 battlestock-report-<date>.png。
  * 纯前端 Canvas，无外部依赖；立绘同源加载，无 CORS 问题。
@@ -182,7 +182,7 @@
     ctx.fillStyle = 'rgba(245,234,208,0.55)';
     ctx.font = '15px "Microsoft YaHei", sans-serif';
     ctx.textAlign = 'right';
-    ctx.fillText('打倒A股大魔王 · 回本之家 · github.com/Astock-Homecoming/battlestock', W - 48, H - 44);
+    ctx.fillText('Astock-Homecoming · 回本之家 · github.com/Astock-Homecoming/battlestock', W - 48, H - 44);
     ctx.textAlign = 'left';
     ctx.fillText('仅供娱乐 · 不构成投资建议', 48, H - 44);
 

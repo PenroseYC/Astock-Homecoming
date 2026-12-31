@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 真实A股版静态设定（数据来自本地行情代理） */
+/* Astock-Homecoming · 真实A股版静态设定（数据来自本地行情代理） */
 (function (root, factory) {
   const data = factory();
   if (typeof module === 'object' && module.exports) module.exports = data;
@@ -7,7 +7,7 @@
   'use strict';
 
   const CONFIG = {
-    title: '打倒A股大魔王',
+    title: 'Astock-Homecoming',
     guild: '回本之家',
     initialNav: 1,
     capitalPerMember: 1000000,   // 净值 1.0000 映射 100 万独立资金

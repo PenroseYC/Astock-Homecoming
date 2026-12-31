@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 角色立绘插槽（生图模型产物自动替换，SVG 立绘兜底） */
+/* Astock-Homecoming · 角色立绘插槽（生图模型产物自动替换，SVG 立绘兜底） */
 (function (root, factory) {
   const api = factory();
   if (typeof module === 'object' && module.exports) module.exports = api;

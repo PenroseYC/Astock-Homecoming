@@ -1,4 +1,4 @@
-# 打倒A股大魔王 · 自动选股买卖功能 开发计划
+# Astock-Homecoming · 自动选股买卖功能 开发计划
 
 > **目标**：参考 QuantDinger-main 的组合选股轮动策略体系（Strategy V2 `on_rebalance`、动态 universe、因子横截面选股、定时调仓、`order_target_percent` 目标权重），为 battlestock 的「队员」建立一套 **自动选股买卖（自动驾驶/AI 托管）** 功能。每位队员可开启「智能托管」，按周/月自动从沪深300/中证500/全市场池中用因子选股、按目标权重建仓/调仓，回测验证后再实盘执行。
 >

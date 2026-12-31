@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 军师自动驾驶单元测试（node tests/autoPilot.test.js）
+/* Astock-Homecoming · 军师自动驾驶单元测试（node tests/autoPilot.test.js）
  * 覆盖：模板完整性与免费性、微调±20%截断、因子降级、权重分配三模式、
  *       封顶 water-filling、调仓规划（先卖后买/T+1锁定/换手上限/资金约束/
  *       持仓只数/清仓优先/最小建仓）、成本估算、调仓时点、配置迁移。 */

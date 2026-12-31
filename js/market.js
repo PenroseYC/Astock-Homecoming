@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 行情数据源（本地实时代理 / 离线演示） */
+/* Astock-Homecoming · 行情数据源（本地实时代理 / 离线演示） */
 (function (root, factory) {
   const D = (typeof module === 'object' && module.exports)
     ? require('./data.js')

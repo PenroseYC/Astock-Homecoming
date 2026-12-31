@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 技术指标纯函数模块（K线/鉴宝/雷达/策略卡共用）
+/* Astock-Homecoming · 技术指标纯函数模块（K线/鉴宝/雷达/策略卡共用）
  * 所有算法为经典公开定义（Wilder 1978 / John J. Murphy），自行实现，无外部依赖。
  * 输入约定：klines 为按时间升序的数组，每项至少含 {close, high, low, volume}。
  * 模块同时支持浏览器全局 root.TA 与 Node require，便于单测。 */

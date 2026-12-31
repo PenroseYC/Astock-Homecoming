@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 策略卡牌单测（node tests/strategies.test.js） */
+/* Astock-Homecoming · 策略卡牌单测（node tests/strategies.test.js） */
 'use strict';
 const S = require('../js/strategies.js');
 const TA = require('../js/indicators.js');

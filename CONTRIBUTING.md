@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢对「打倒A股大魔王」的关注！本项目是一个伪装成 RPG 的 A 股组合查看器，欢迎提交 Issue 与 Pull Request。
+感谢对「Astock-Homecoming」的关注！本项目是一个伪装成 RPG 的 A 股组合查看器，欢迎提交 Issue 与 Pull Request。
 
 ## 开发环境
 

@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 真实A股版规则引擎（队员=独立100万基金，净值=战斗力） */
+/* Astock-Homecoming · 真实A股版规则引擎（队员=独立100万基金，净值=战斗力） */
 (function (root, factory) {
   const Data = (typeof module === 'object' && module.exports)
     ? require('./data.js')
@@ -28,6 +28,25 @@
   const CUSTOM_STOCKS = {};
   function stockByCode(code) {
     return D.STOCKS.find(s => s.code === code) || CUSTOM_STOCKS[code] || null;
+  }
+  // 由代码推断板块板别（军师 universe 的沪深300成分股不在基础池，无元数据时用）
+  function boardOfCode(code) {
+    return /^68/.test(code) ? 'star' : (/^30/.test(code) ? 'gem' : 'main');
+  }
+  // 股票元信息：基础池/自选股优先；回退行情快照（军师 universe 股票仅存在于快照中，
+  // 否则持仓表/手动买卖这类基础池之外的票会因查不到元数据而报错或无法交易）
+  function stockMetaOf(state, code) {
+    const s = stockByCode(code);
+    if (s) return s;
+    const q = state && state.snapshot && state.snapshot.stocks ? state.snapshot.stocks[code] : null;
+    if (q) return {
+      code,
+      name: String(q.name || code),
+      sector: String(q.sector || '其他'),
+      board: boardOfCode(code),
+      universe: true
+    };
+    return null;
   }
   function addCustomStock(state, meta) {
     const code = String((meta && meta.code) || '');
@@ -669,7 +688,7 @@
       return { ok: false, msg: '本交易日已结算，请等待下一交易日行情。' };
     }
     const m = state.members.find(x => x.id === memberId);
-    const s = stockByCode(code);
+    const s = stockMetaOf(state, code);
     const q = state.snapshot.stocks[code];
     if (!m || m.status !== 'active') return { ok: false, msg: '该队员不可交易。' };
     if (!s || !q || !q.price) return { ok: false, msg: '暂未获取到「' + (s ? s.name : code) + '」的有效行情。' };
@@ -734,7 +753,7 @@
       return { ok: false, msg: '本交易日已结算，请等待下一交易日行情。' };
     }
     const m = state.members.find(x => x.id === memberId);
-    const s = stockByCode(code);
+    const s = stockMetaOf(state, code);
     const q = state.snapshot.stocks[code];
     if (!m || m.status !== 'active') return { ok: false, msg: '该队员不可交易。' };
     if (!s || !q || !q.price) return { ok: false, msg: '找不到该股票的有效行情。' };
@@ -1605,7 +1624,7 @@
       return { ok: false, msg: '文件不是有效的 JSON：' + e.message };
     }
     if (!data || typeof data !== 'object') return { ok: false, msg: '文件内容为空或格式错误。' };
-    if (data.app !== 'battlestock') return { ok: false, msg: '这不是打倒A股大魔王的存档文件。' };
+    if (data.app !== 'battlestock') return { ok: false, msg: '这不是Astock-Homecoming的存档文件。' };
     const s = data.state;
     if (!s || !Array.isArray(s.members) || !s.bosses || !s.snapshot) {
       return { ok: false, msg: '存档数据不完整（缺少 members / bosses / snapshot）。' };
@@ -2414,7 +2433,7 @@
     portfolioAnalytics, attributionAnalytics, riskAlerts, exportSnapshot, importSnapshot,
     exportCSV, migrateState,
     loadMeta, saveMeta, commitRun, saveRun, loadRun, clearRun, hydrate,
-    stockByCode, addCustomStock, syncCustomStocks, classById, bossById, tacticById, activeMembers,
+    stockByCode, stockMetaOf, boardOfCode, addCustomStock, syncCustomStocks, classById, bossById, tacticById, activeMembers,
     tradeBuyWithMeta, rarityOf, rarityAll, RARITY_TIERS,
     equipmentSlotsOf, EQUIP_SLOTS,
     createReplay, replayBuy, replaySell, replayNav,

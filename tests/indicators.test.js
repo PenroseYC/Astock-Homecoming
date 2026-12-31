@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 技术指标单元测试（node tests/indicators.test.js）
+/* Astock-Homecoming · 技术指标单元测试（node tests/indicators.test.js）
  * 用手工构造的 K 线序列验证 RSI/MACD/ADX/BOLL/ATR/量比的数值正确性（误差 <0.01）。 */
 'use strict';
 const TA = require('../js/indicators.js');

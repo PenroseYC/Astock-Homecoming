@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 启动入口与行情调度 */
+/* Astock-Homecoming · 启动入口与行情调度 */
 (function (root) {
   'use strict';
   const E = root.BattleStock;
@@ -131,6 +131,10 @@
         const map = {};
         for (const s of res.items) map[s.code] = s;
         state.universe = map;
+        // v3.0.2 存档瘦身不再持久化 universe；异步重建后必须重新注册进
+        // CUSTOM_STOCKS，否则 stockByCode 对沪深300成分返回 null —— 军师持仓表渲染
+        // 崩溃、专精/套装/板块封顶失效、手动买卖被拒（v3.0.2 引入的回归）
+        E.syncCustomStocks(state);
         E.saveRun(state);
         console.log('股票池扩容：沪深300 ' + res.items.length + ' 只已并入');
         render();

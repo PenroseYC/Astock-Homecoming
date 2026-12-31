@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 横截面因子库单元测试（node tests/factors.test.js）
+/* Astock-Homecoming · 横截面因子库单元测试（node tests/factors.test.js）
  * 覆盖：原始因子数值正确性、去极值、Z-score、分位排名、市值中性化、
  *       面板覆盖率、合成打分（缺失因子自动降权）、边界情况。 */
 'use strict';

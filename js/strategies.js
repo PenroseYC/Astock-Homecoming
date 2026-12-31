@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · 策略卡牌回测沙盘（v1.3 S1）
+/* Astock-Homecoming · 策略卡牌回测沙盘（v1.3 S1）
  * 4 张经典策略卡：海龟突破 / 双均线 / RSI回摆 / ATR吊灯
  * js/strategies.js：纯函数模拟器（K线数组 → 信号序列 → 模拟净值），可单测。
  * 复用 js/indicators.js 的 TA 模块；浏览器全局 root.GameStrategies；Node require 可用。 */

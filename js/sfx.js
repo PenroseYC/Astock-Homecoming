@@ -1,4 +1,4 @@
-/* 打倒A股大魔王 · Web Audio 音效合成（无素材依赖）
+/* Astock-Homecoming · Web Audio 音效合成（无素材依赖）
  * js/sfx.js：买入叮 / 卖出咚 / 暴击轰 / 升级琶音 / 魔王受伤重击 / 结算号角
  * 设置里 state.settings.muted 可静音。浏览器专用，Node 下为空实现。 */
 (function (root, factory) {

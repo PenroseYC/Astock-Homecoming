@@ -1,20 +1,41 @@
 @echo off
-REM æ‰“å€’Aè‚¡å¤§é­”ç‹ Â· Windows ä¸€é”®å¯åŠ¨
-REM ç”¨æ³•ï¼šåŒå‡»æœ¬æ–‡ä»¶ï¼Œæˆ–åœ¨é¡¹ç›®æ ¹ç›®å½•è¿è¡Œ start.bat [ç«¯å£]
 setlocal
+title Astock-Homecoming ¡¤ Æô¶¯Æ÷
 cd /d "%~dp0"
-set PORT=%1
-if "%PORT%"=="" set PORT=8765
-echo.
+
+set PORT=8765
+
+REM ÒÑÓĞ·şÎñÔÚÅÜ ¡ú Ö±½Ó´ò¿ªä¯ÀÀÆ÷£¬²»ÖØ¸´Æğ·şÎñ
+netstat -ano | findstr ":%PORT% " | findstr "LISTENING" >nul 2>&1
+if %errorlevel%==0 (
+  echo [i] ¼ì²âµ½·şÎñÒÑÔÚÔËĞĞ£¬Ö±½Ó´ò¿ªÓÎÏ·Ò³Ãæ...
+  start "" http://127.0.0.1:%PORT%
+  ping -n 3 127.0.0.1 >nul
+  exit /b 0
+)
+
+REM ÕÒ Python£¨ÓÅÏÈ python£¬»ØÍË py Æô¶¯Æ÷£©
+set "PY="
+where python >nul 2>&1 && set "PY=python"
+if not defined PY where py >nul 2>&1 && set "PY=py"
+if not defined PY (
+  echo [x] Î´ÕÒµ½ Python¡£Çë°²×° Python 3 ²¢¹´Ñ¡ "Add Python to PATH" ºóÖØÊÔ¡£
+  pause
+  exit /b 1
+)
+
 echo ============================================
-echo   æ‰“å€’Aè‚¡å¤§é­”ç‹ Â· æœ¬åœ°è¡Œæƒ…ä»£ç† + é™æ€æ‰˜ç®¡
-echo ============================================
-echo   è®¿é—®åœ°å€: http://127.0.0.1:%PORT%
-echo   API åœ°å€: http://127.0.0.1:%PORT%/api/health
-echo   æŒ‰ Ctrl+C åœæ­¢
+echo   Astock-Homecoming ¡¤ ±¾µØĞĞÇé´úÀí + ¾²Ì¬ÍĞ¹Ü
+echo   ÓÎÏ·µØÖ·: http://127.0.0.1:%PORT%
+echo   ¹Ø±Õ±¾´°¿Ú¼´Í£Ö¹·şÎñ£¨´æµµÔÚ data\save.json£©
 echo ============================================
 echo.
-python server.py %PORT%
+
+REM 2 Ãëºó×Ô¶¯´ò¿ªä¯ÀÀÆ÷
+start "" powershell -NoProfile -WindowStyle Hidden -Command "Start-Sleep 2; Start-Process 'http://127.0.0.1:%PORT%'"
+
+%PY% server.py %PORT%
+
 echo.
-echo æœåŠ¡å·²åœæ­¢ã€‚
+echo ·şÎñÒÑÍ£Ö¹¡£
 pause
