@@ -40,6 +40,60 @@ SAVE_FILE = ROOT / "data" / "save.json"   # 游戏存档权威副本（run + met
 DISK_CACHE_TTL = 30 * 60   # 磁盘缓存保留 30 分钟，主要服务冷启动与上游抖动
 QUOTE_TTL = 60         # 1 分钟缓存：游戏实时性与稳定性的平衡点；上游失败时才回退磁盘缓存
 
+# ===== 出站请求守卫（防 SSRF）=====
+# 本服务所有上游请求必须经 safe_urlopen()：只允许 http(s) 协议、主机在上游白名单内、且不是本机/内网地址；
+# 跳转后的目标也要复核（防止上游 302 把请求带到任意主机）。白名单 = 下面各上游常量实际用到的主机。
+UPSTREAM_HOSTS = frozenset({
+    "vip.stock.finance.sina.com.cn", "finance.sina.com.cn", "money.finance.sina.com.cn",
+    "web.ifzq.gtimg.cn", "qt.gtimg.cn", "smartbox.gtimg.cn", "gu.qq.com",
+    "push2.eastmoney.com", "push2his.eastmoney.com", "searchapi.eastmoney.com",
+})
+_PRIVATE_HOST_RE = re.compile(
+    r"^(localhost|.*\.local|0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?|\[?fe80:|\[?fc|\[?fd)",
+    re.I)
+
+
+def assert_upstream_url(url):
+    """出站 URL 校验：协议 http(s) + 主机在白名单 + 非本机/内网。不通过直接抛 ValueError。"""
+    target = url if isinstance(url, str) else getattr(url, "full_url", "")
+    u = urlparse(target)
+    host = (u.hostname or "").lower()
+    if u.scheme not in ("http", "https"):
+        raise ValueError("上游协议不允许: %s" % u.scheme)
+    if not host or host not in UPSTREAM_HOSTS or _PRIVATE_HOST_RE.match(host):
+        raise ValueError("上游主机不在白名单: %s" % (host or "<空>"))
+    return url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跟随跳转前复核新地址，仍必须在白名单内。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        assert_upstream_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_UPSTREAM_OPENER = urllib.request.build_opener(_SafeRedirectHandler)
+
+
+def safe_urlopen(req, timeout=10):
+    """所有出站请求的统一入口（server.py 内不要直接调用 urlopen）。"""
+    assert_upstream_url(req)
+    return _UPSTREAM_OPENER.open(req, timeout=timeout)
+
+
+def safe_page(n, lo=1, hi=50):
+    """分页参数只接受 [lo, hi] 内的整数（bool 与非整浮点一律拒绝）。"""
+    if isinstance(n, bool) or (isinstance(n, float) and not n.is_integer()):
+        raise ValueError("分页参数非法: %r" % (n,))
+    try:
+        n = int(n)
+    except (TypeError, ValueError):
+        raise ValueError("分页参数非法: %r" % (n,))
+    if n < lo or n > hi:
+        raise ValueError("分页参数越界: %r" % (n,))
+    return n
+
 INDEX_SECIDS = {
     "sse": "1.000001", "star": "1.000688",
     # A3 轮换副本：中证1000 / 创业板指 / 沪深300
@@ -469,12 +523,16 @@ INDEX_CONSTITUENTS = {
 
 def fetch_sina_node_items(node, pages):
     """新浪节点成分股（JSON，分页 100）。返回 [{code, name}]。"""
+    # node 来自 INDEX_CONSTITUENTS 常量表；此处仍做格式校验，确保它只能拼进白名单上游的查询串
+    if not re.fullmatch(r"[A-Za-z0-9_#.\-]{1,32}", str(node)):
+        raise ValueError("节点参数非法: %r" % (node,))
+    pages = safe_page(pages, 1, 10)
     out = []
     for page in range(1, pages + 1):
         req = urllib.request.Request(
             SINA_NODE_URL.format(page=page, node=node),
             headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn"})
-        txt = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "replace")
+        txt = safe_urlopen(req, timeout=10).read().decode("gbk", "replace")
         items = json.loads(txt)
         if not items:
             break
@@ -490,7 +548,7 @@ def fetch_kc100_items():
     """科创100（000698）成分股：新浪成分页 HTML 解析。返回 [{code, name}]。"""
     req = urllib.request.Request(SINA_KC100_PAGE,
                                  headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn"})
-    txt = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "replace")
+    txt = safe_urlopen(req, timeout=10).read().decode("gbk", "replace")
     out = []
     for row in re.findall(r"<tr[^>]*>(.*?)</tr>", txt, re.S):
         m = re.search(r'<td><div align="center">(\d{6})</div></td>\s*<td><div align="center">(.*?)</div></td>', row, re.S)
@@ -547,7 +605,7 @@ def fetch_hs300_list():
         req = urllib.request.Request(
             HS300_LIST_URL.format(page=page),
             headers={"User-Agent": UA, "Referer": "https://finance.sina.com.cn"})
-        txt = urllib.request.urlopen(req, timeout=10).read().decode("gbk", "replace")
+        txt = safe_urlopen(req, timeout=10).read().decode("gbk", "replace")
         items = json.loads(txt)
         if not items:
             raise ValueError("新浪沪深300第%d页返回空" % page)
@@ -654,7 +712,7 @@ def fetch_json(url, ttl=QUOTE_TTL):
         return CACHE[url][1]
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
-        with urllib.request.urlopen(req, timeout=8) as resp:
+        with safe_urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8"))
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
         # 磁盘缓存仅作上游失败时的兜底（可能陈旧），不作为常规数据源
@@ -679,7 +737,7 @@ def fetch_text(url, ttl=QUOTE_TTL, encoding="utf-8"):
     disk_key = url + "|enc=" + encoding
     try:
         req = urllib.request.Request(url, headers={"User-Agent": UA, "Referer": "https://gu.qq.com/"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with safe_urlopen(req, timeout=10) as resp:
             text = resp.read().decode(encoding, "replace")
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         disk = _disk_read("text", disk_key, DISK_CACHE_TTL)

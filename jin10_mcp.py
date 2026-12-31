@@ -8,16 +8,55 @@ config.local.json 只留在本地，服务器绝不会把密钥返回给浏览�
 """
 import json
 import os
+import re
 import threading
 import urllib.error
 import urllib.request
 from pathlib import Path
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parent
 CONFIG_FILE = ROOT / "config.local.json"
 DEFAULT_URL = "https://mcp.jin10.com/mcp"
 PROTOCOL_VERSION = "2025-03-26"
 UA = "Mozilla/5.0 BattleStockRPG/2.0 (Jin10 MCP client)"
+
+# ===== 端点校验（防 SSRF）=====
+# MCP 端点来自本地配置（config.local.json 的 jin10.serverUrl，缺省为常量）。这里仍强制：
+# https + 公网域名（拒绝本机/内网/链路本地/IP 字面量/userinfo），且不跟随跳转——
+# 请求携带 Bearer 密钥，302 到别的主机等于把密钥送出去。
+_PRIVATE_HOST_RE = re.compile(
+    r"^(localhost|.*\.local|.*\.internal|.*\.localhost|0\.0\.0\.0|127\.|10\.|192\.168\.|169\.254\.|"
+    r"172\.(1[6-9]|2\d|3[01])\.|\[?::1\]?|\[?fe80:|\[?fc|\[?fd)", re.I)
+
+
+def validate_endpoint(url):
+    """校验 MCP 端点；不合法抛 ValueError（错误信息不含 URL 本身）。"""
+    u = urlparse(url if isinstance(url, str) else "")
+    host = (u.hostname or "").lower()
+    if u.scheme != "https":
+        raise ValueError("MCP 端点必须为 https")
+    if u.username or u.password:
+        raise ValueError("MCP 端点不允许携带 userinfo")
+    if not host or "." not in host or re.fullmatch(r"[0-9.:\[\]]+", host) or _PRIVATE_HOST_RE.match(host):
+        raise ValueError("MCP 端点主机不合法（须为公网域名）")
+    return url
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁用跳转：MCP 端点不应 302；跟随跳转可能把 Bearer 密钥泄露给第三方主机。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, "MCP 端点返回跳转，已拒绝跟随", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirectHandler)
+
+
+def _open(req, timeout):
+    """出站统一入口：先校验端点，再经禁跳转 opener 发出。"""
+    validate_endpoint(req.full_url)
+    return _OPENER.open(req, timeout=timeout)
 
 _lock = threading.Lock()
 _session_id = None
@@ -66,7 +105,7 @@ def _post(message, session_id=None, timeout=12):
     if session_id:
         headers["Mcp-Session-Id"] = session_id
     req = urllib.request.Request(url, data=json.dumps(message).encode("utf-8"), headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open(req, timeout=timeout) as resp:
         ct = resp.headers.get("Content-Type", "")
         sid = resp.headers.get("Mcp-Session-Id")
         raw = resp.read().decode("utf-8", "replace")

@@ -25,3 +25,6 @@ data/save.json
 data/*.json
 !data/.gitkeep
 .workbuddy/
+
+# 安全扫描插件（Mimosa）的本地扫描记录
+.mimosa/

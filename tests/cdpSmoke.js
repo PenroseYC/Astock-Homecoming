@@ -8,7 +8,7 @@
  * 不触碰主仓库的工作区与存档）。退出码 0 = 全部通过。
  */
 'use strict';
-const { spawn, execSync } = require('child_process');
+const { spawn, execFileSync } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -50,10 +50,11 @@ async function main() {
   //    Windows 下分两步走（cmd 管道对路径转义不可靠）：导出 zip → 系统 bsdtar 解压
   fs.mkdirSync(TMP, { recursive: true });
   const zipPath = path.join(TMP, '_src.zip');
-  execSync(`git archive --format=zip -o "${zipPath}" HEAD`, { cwd: ROOT });
+  // 无 shell 调用（execFileSync + 参数数组）：路径不经字符串拼进命令行，杜绝命令注入
+  execFileSync('git', ['archive', '--format=zip', '-o', zipPath, 'HEAD'], { cwd: ROOT });
   // 注意：PATH 里可能是 MSYS tar（会把 C: 当远程主机），显式用系统自带的 bsdtar
   const sysTar = process.platform === 'win32' ? 'C:/Windows/System32/tar.exe' : 'tar';
-  execSync(`"${sysTar}" -xf "${zipPath}" -C "${TMP}"`);
+  execFileSync(sysTar, ['-xf', zipPath, '-C', TMP]);
   fs.rmSync(zipPath, { force: true });
 
   // 2) 隔离 server（临时目录里跑，data/ 写在拷贝里，不污染主仓库）
