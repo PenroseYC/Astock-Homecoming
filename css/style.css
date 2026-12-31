@@ -512,6 +512,12 @@ input[type="number"] { width: 68px; }
 .appraise-val { font-size: 13px; font-weight: 800; margin: 2px 0; }
 .appraise-note { font-size: 10px; line-height: 1.4; }
 .appraise-verdict { margin-top: 8px; font-size: 12px; font-weight: 700; }
+
+/* 鉴宝 · 军师因子视角 */
+.appraise-factor {
+  margin-top: 8px; padding: 7px 8px; border: 2px dashed var(--ink);
+  border-radius: 10px; background: #fffdf5;
+}
 .spark-wrap { margin-top: 4px; }
 .spark-wrap svg { border-radius: 4px; background: #fff; }
 
@@ -696,6 +702,76 @@ input[type="number"] { width: 68px; }
 }
 .stance-btn.active { background: #c8f2d8; box-shadow: 0 1px 0 var(--ink); transform: translateY(1px); }
 .stance-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+/* ===== 军师自动驾驶（自动选股轮动）===== */
+.ap-card {
+  border: 2px solid var(--ink); border-radius: 12px; background: #fff9e9;
+  padding: 9px 10px; margin: 8px 0; box-shadow: 0 2px 0 var(--ink);
+}
+.ap-card.off { background: #f3ead6; }
+.ap-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.ap-switch { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 900; cursor: pointer; }
+.ap-switch input { width: 16px; height: 16px; cursor: pointer; }
+.ap-status { font-size: 11px; font-weight: 800; padding: 2px 8px; border-radius: 999px; border: 2px solid var(--ink); }
+.ap-status.armed { background: #c8f2d8; }
+.ap-status.idle { background: #eee3c8; }
+.ap-status.paused { background: #ffd9c2; }
+.ap-status.stopped { background: #f7c9c4; }
+.ap-templates { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-top: 8px; }
+@media (max-width: 560px) { .ap-templates { grid-template-columns: repeat(2, 1fr); } }
+.ap-tpl {
+  cursor: pointer; font-family: inherit; text-align: left; padding: 6px 7px;
+  border: 2px solid var(--ink); border-radius: 9px; background: #fffdf5;
+  box-shadow: 0 2px 0 var(--ink); font-size: 11px; font-weight: 800; line-height: 1.35;
+}
+.ap-tpl small { display: block; font-weight: 700; font-size: 10px; color: var(--ink-soft); }
+.ap-tpl.active { background: linear-gradient(180deg, #ffe28a, #f2b63d); box-shadow: 0 1px 0 var(--ink); transform: translateY(1px); }
+.ap-tpl:disabled { opacity: .5; cursor: not-allowed; }
+.ap-desc { font-size: 11px; color: var(--ink-soft); margin: 7px 0 0; line-height: 1.5; }
+.ap-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+.ap-meta { display: flex; gap: 10px; flex-wrap: wrap; font-size: 11px; font-weight: 800; margin-top: 7px; color: var(--ink-soft); }
+.ap-meta b { color: var(--ink); }
+.ap-progress { font-size: 11px; font-weight: 800; color: var(--wood); margin-top: 6px; }
+.ap-error { font-size: 11px; font-weight: 800; color: var(--red); margin-top: 6px; }
+.ap-orders { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 6px; }
+.ap-orders th, .ap-orders td { padding: 3px 5px; border-bottom: 1px solid rgba(43,26,16,.16); text-align: left; }
+.ap-orders th { font-weight: 900; color: var(--ink-soft); }
+.ap-orders .buy { color: var(--red); font-weight: 900; }
+.ap-orders .sell { color: var(--green); font-weight: 900; }
+.ap-diag { font-size: 11px; color: var(--wood); margin-top: 5px; line-height: 1.5; }
+
+/* 归因摘要 */
+.ap-att { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+.ap-att-item {
+  flex: 1 1 90px; min-width: 90px; padding: 5px 8px; border: 2px solid var(--ink);
+  border-radius: 9px; background: #fffdf5; box-shadow: 0 1px 0 var(--ink);
+}
+.ap-att-item small { display: block; font-size: 10px; font-weight: 700; color: var(--ink-soft); }
+.ap-att-item b { font-size: 12px; font-weight: 900; }
+
+/* 参数微调与风控 */
+.ap-tune { margin-top: 8px; padding: 8px; border: 2px dashed var(--ink); border-radius: 10px; background: #fffdf5; }
+.ap-tune-title { font-size: 11px; font-weight: 900; color: var(--wood-dark); margin-bottom: 5px; }
+.ap-tune-row {
+  display: grid; grid-template-columns: 88px 1fr 52px; align-items: center;
+  gap: 6px; font-size: 11px; font-weight: 800; margin-bottom: 5px;
+}
+.ap-tune-row input[type=range] { width: 100%; accent-color: var(--wood); cursor: pointer; }
+.ap-tune-row b { text-align: right; font-size: 11px; }
+.ap-tune-row .code { grid-column: 1 / -1; font-size: 10px; }
+
+/* 回测弹窗 */
+.ap-curve { width: 100%; height: auto; display: block; background: #fffdf5;
+  border: 2px solid var(--ink); border-radius: 8px; box-shadow: 0 1px 0 var(--ink); }
+.ap-bt-charts { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 10px; margin-top: 10px; }
+.ap-bt-chart { border: 2px solid var(--ink); border-radius: 10px; padding: 7px; background: #fff9e9; }
+
+/* 调仓日志时间线 */
+.ap-log-item {
+  border: 2px solid var(--ink); border-radius: 10px; background: #fffdf5;
+  padding: 7px 9px; margin-top: 8px; box-shadow: 0 1px 0 var(--ink);
+}
+.ap-log-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; margin-bottom: 4px; }
 .exposure-strip { display: flex; flex-wrap: wrap; gap: 4px; margin: 6px 0 2px; }
 .guild-card h4 { margin: 0 0 8px; font-size: 13px; }
 .formation-list { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }

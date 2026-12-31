@@ -217,12 +217,125 @@
     return request('/health');
   }
 
+  // ===== 军师自动驾驶：因子面板 =====
+  // 服务端单批上限 80 只且受腾讯 K 线限速约束，这里分页拉取后合并。
+  // 服务端只给「原始因子值」，截面标准化由 js/factors.js 统一完成。
+  const FACTOR_BATCH = 60;
+  const FACTOR_CACHE = new Map();
+  const FACTOR_TTL = 10 * 60 * 1000;
+
+  async function postJson(path, body) {
+    const resp = await fetch(baseUrl.replace(/\/$/, '') + path, {
+      method: 'POST',
+      cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!resp.ok) {
+      let detail = 'HTTP ' + resp.status;
+      try { detail = (await resp.json()).error || detail; } catch (e) { /* ignore */ }
+      throw new Error(detail);
+    }
+    return resp.json();
+  }
+
+  /**
+   * 拉一批标的的原始因子值（/api/factors，分页合并）。
+   * @returns {Promise<{items:Object, errors:Object, count:number, requested:number}>}
+   */
+  async function fetchFactorPanel(codes, factors, opts) {
+    const list = (codes || []).filter(Boolean);
+    const o = opts || {};
+    if (!list.length) return { items: {}, errors: {}, count: 0, requested: 0 };
+    if (mode === 'demo') return { items: {}, errors: {}, count: 0, requested: list.length, demo: true };
+
+    const key = list.slice().sort().join(',') + '|' + (factors || []).join(',');
+    const hit = FACTOR_CACHE.get(key);
+    if (hit && Date.now() - hit.ts < FACTOR_TTL) return hit.data;
+
+    const items = {}, errors = {};
+    const chunks = [];
+    for (let i = 0; i < list.length; i += FACTOR_BATCH) chunks.push(list.slice(i, i + FACTOR_BATCH));
+    let done = 0;
+    for (const chunk of chunks) {
+      try {
+        const data = await postJson('/factors', { codes: chunk, factors: factors || [] });
+        Object.assign(items, data.items || {});
+        Object.assign(errors, data.errors || {});
+      } catch (e) {
+        for (const c of chunk) errors[c] = (e && e.message) || '取因子失败';
+      }
+      done += chunk.length;
+      if (typeof o.onProgress === 'function') o.onProgress(done, list.length);
+    }
+    const out = { items, errors, count: Object.keys(items).length, requested: list.length };
+    FACTOR_CACHE.set(key, { ts: Date.now(), data: out });
+    return out;
+  }
+
+  /**
+   * 离线演示用的确定性合成 K 线：同一代码每次生成同一条曲线，便于复现演示。
+   * 明确标记 demo=true，绝不当成真实行情使用。
+   */
+  function demoKlines(code, limit) {
+    const n = Math.max(30, limit || 130);
+    let seed = 0;
+    for (let i = 0; i < String(code).length; i++) seed = (seed * 31 + String(code).charCodeAt(i)) >>> 0;
+    const rand = mulberry32(seed || 1);
+    const out = [];
+    let p = 8 + (seed % 40);
+    const drift = ((seed % 7) - 3) * 0.0006;
+    for (let i = 0; i < n; i++) {
+      const shock = gauss(rand) * 0.012;
+      const open = p;
+      p = Math.max(0.5, p * (1 + drift + shock));
+      out.push({
+        date: 'DEMO-' + String(i + 1).padStart(3, '0'),
+        open: Number(open.toFixed(3)),
+        close: Number(p.toFixed(3)),
+        high: Number((Math.max(open, p) * 1.006).toFixed(3)),
+        low: Number((Math.min(open, p) * 0.994).toFixed(3)),
+        volume: Math.round(800 + rand() * 2400) * 100,
+        demo: true
+      });
+    }
+    return out;
+  }
+
+  /**
+   * 给军师自动驾驶准备候选池面板。
+   * 实时模式走 /api/factors（只传原始因子值，省掉上万根 K 线）；
+   * 离线演示模式用确定性合成 K 线，并在返回值里标明 source='demo'。
+   *
+   * @returns {Promise<{panel:Object, source:string, count:number, errors:Object}>}
+   */
+  async function fetchAutoPilotPanel(codes, opts) {
+    const list = (codes || []).filter(Boolean);
+    const o = opts || {};
+    if (!list.length) return { panel: {}, source: mode, count: 0, errors: {} };
+
+    if (mode === 'demo') {
+      const panel = {};
+      for (const code of list) panel[code] = { klines: demoKlines(code, 130), demo: true };
+      if (typeof o.onProgress === 'function') o.onProgress(list.length, list.length);
+      return { panel, source: 'demo', count: Object.keys(panel).length, errors: {} };
+    }
+
+    const res = await fetchFactorPanel(list, null, o);
+    const panel = {};
+    for (const code of Object.keys(res.items || {})) {
+      panel[code] = { raw: res.items[code] };
+    }
+    return { panel, source: 'live', count: Object.keys(panel).length, errors: res.errors || {} };
+  }
+
   return {
     getMode: () => mode,
     setMode: m => { mode = (m === 'demo') ? 'demo' : 'live'; return mode; },
     getBase: () => baseUrl,
     setBase: u => { baseUrl = String(u || C.proxyBase).trim(); return baseUrl; },
     fetchSnapshot, fetchHistory, fetchKlines, fetchIndicators, fetchIndicatorsLocal,
-    fetchQuotes, searchStocks, fetchUniverse, fetchConstituents, health, generateDemoSnapshot
+    fetchQuotes, searchStocks, fetchUniverse, fetchConstituents, health, generateDemoSnapshot,
+    fetchFactorPanel, fetchAutoPilotPanel, demoKlines
   };
 });

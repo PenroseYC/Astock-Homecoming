@@ -1,8 +1,8 @@
-﻿/* 打倒A股大魔王 · Service Worker（v2.5）
+/* 打倒A股大魔王 · Service Worker（v2.5）
  * 策略：HTML / JS / CSS network-first（始终拿最新，失败回退缓存），
  *       图片等其它静态 cache-first；API 不缓存；断网时用缓存的 index.html 兜底。
  * 注意：每次发布静态资源更新请递增 CACHE 版本号。 */
-const CACHE = 'battlestock-v2.5';
+const CACHE = 'battlestock-v2.9';
 const ASSETS = [
   './',
   './index.html',
@@ -10,6 +10,8 @@ const ASSETS = [
   './js/data.js',
   './js/market.js',
   './js/indicators.js',
+  './js/factors.js',
+  './js/autoPilot.js',
   './js/kline.js',
   './js/strategies.js',
   './js/share.js',

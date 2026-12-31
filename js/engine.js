@@ -3,10 +3,13 @@
   const Data = (typeof module === 'object' && module.exports)
     ? require('./data.js')
     : root.GameData;
-  const api = factory(Data);
+  const AP = (typeof module === 'object' && module.exports)
+    ? require('./autoPilot.js')
+    : root.AutoPilot;
+  const api = factory(Data, AP);
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.BattleStock = api;
-})(typeof self !== 'undefined' ? self : this, function (D) {
+})(typeof self !== 'undefined' ? self : this, function (D, AP) {
   'use strict';
 
   const C = D.CONFIG;
@@ -238,7 +241,13 @@
       peakPower: 1,
       maxDrawdown: 0,
       hotHits: 0,
-      talents: { dmg: 0, guard: 0, fee: 0 }
+      talents: { dmg: 0, guard: 0, fee: 0 },
+      // v2.3 军师自动驾驶（默认关闭，免费基础功能）
+      autoPilot: AP ? AP.emptyAutoPilot() : {
+        enabled: false, templateId: '', customParams: {}, lastRebalanceDay: -1,
+        lastRebalanceDate: '', status: 'idle', lastReport: null,
+        totalTrades: 0, totalTurnover: 0, rebalanceCount: 0, myTemplates: []
+      }
     };
     state.members.push(member);
     if (!state.captainId) state.captainId = member.id;
@@ -435,6 +444,22 @@
       const sb = D.SECTOR_BOSSES.find(x => x.id === id);
       if (sb) rescaleBoss(s.sectorBosses[id], sb.baseHp);
     }
+    // v2.3 军师自动驾驶：旧档补齐 autoPilot 字段（默认关闭，不影响既有玩法）
+    for (const m of s.members || []) {
+      if (!m.autoPilot || typeof m.autoPilot !== 'object') {
+        m.autoPilot = AP ? AP.emptyAutoPilot() : {
+          enabled: false, templateId: '', customParams: {}, lastRebalanceDay: -1,
+          lastRebalanceDate: '', status: 'idle', lastReport: null,
+          totalTrades: 0, totalTurnover: 0, rebalanceCount: 0, myTemplates: []
+        };
+      } else if (AP) {
+        const blank = AP.emptyAutoPilot();
+        for (const k of Object.keys(blank)) {
+          if (m.autoPilot[k] === undefined) m.autoPilot[k] = blank[k];
+        }
+      }
+    }
+    if (typeof s.version !== 'number' || s.version < 2) s.version = 2;
     return s;
   }
 
@@ -1672,6 +1697,496 @@
     return { ok: true, days, amount, msg: '🎁 每日登录赠送声望 +' + amount + '（累计 ' + days + ' 天）' };
   }
 
+  // ===== 军师自动驾驶（自动选股买卖）=====
+  // 设计：引擎只负责「状态 + 落盘」，选股与调仓规划在 js/autoPilot.js（纯函数、可单测）。
+  // 行情面板由调用方（ui/main）预先拉取后传入，引擎保持同步、无网络依赖。
+
+  function ensureAutoPilot(m) {
+    if (!AP) return { enabled: false, status: 'idle', lastRebalanceDay: -1 };
+    if (!m.autoPilot || typeof m.autoPilot !== 'object') m.autoPilot = AP.emptyAutoPilot();
+    const ap = m.autoPilot;
+    const blank = AP.emptyAutoPilot();
+    for (const k of Object.keys(blank)) {
+      if (ap[k] === undefined) ap[k] = blank[k];
+    }
+    if (!Array.isArray(ap.myTemplates)) ap.myTemplates = [];
+    if (!ap.customParams || typeof ap.customParams !== 'object') ap.customParams = {};
+    return ap;
+  }
+
+  // 军师可选股票池：真实可得行情的标的（含沪深300 / 自选 / 基础池），剔除 ST 与无行情
+  function autoPilotUniverse(state, limit) {
+    const snap = state.snapshot;
+    if (!snap) return [];
+    const seen = new Set();
+    const out = [];
+    const add = code => {
+      if (!code || seen.has(code)) return;
+      seen.add(code);
+      const q = snap.stocks[code];
+      if (!q || !q.price || !(q.price > 0)) return;
+      const name = String(q.name || (stockByCode(code) || {}).name || '');
+      if (/ST|退/i.test(name)) return;         // 剔除风险警示与退市整理
+      out.push(code);
+    };
+    for (const k of Object.keys(state.universe || {})) add(k);
+    for (const k of Object.keys(state.extraStocks || {})) add(k);
+    for (const s of D.STOCKS) add(s.code);
+    const cap = Math.max(1, Math.round(Number(limit) || 60));
+    return out.slice(0, cap);
+  }
+
+  // 开关 / 换军师 / 微调参数（军师免费，无声望消耗）
+  function setAutoPilot(state, memberId, patch) {
+    const m = state.members.find(x => x.id === memberId);
+    if (!m) return { ok: false, msg: '找不到该队员。' };
+    const ap = ensureAutoPilot(m);
+    const p = patch || {};
+    let msg = '';
+
+    if (p.templateId) {
+      if (!AP || !AP.TEMPLATE_BY_ID[p.templateId]) return { ok: false, msg: '未知军师模板。' };
+      if (ap.templateId !== p.templateId) {
+        ap.templateId = p.templateId;
+        ap.lastRebalanceDay = -1;       // 换军师 → 下次可直接调仓
+        ap.customParams = {};          // 换军师 → 微调参数回到默认
+        msg = '已改派「' + AP.TEMPLATE_BY_ID[p.templateId].name + '」，下次结算前按新策略调仓。';
+      }
+    }
+
+    if (p.customParams !== undefined) {
+      const tplId = ap.templateId || 'momentum';
+      const r = AP.normalizeTemplate(tplId, p.customParams);
+      ap.customParams = p.customParams || {};
+      if (r.rejected.length) {
+        return { ok: true, msg: msg || '参数微调已受理，部分取值超出范围。', rejected: r.rejected,
+                 effective: r.applied };
+      }
+      msg = msg || '参数微调已生效（核心逻辑锁定，仅允许默认值 ±20% 内调整）。';
+    }
+
+    if (p.risk !== undefined) {
+      const before = AP.normalizeRisk(ap.risk);
+      const after = AP.normalizeRisk(Object.assign({}, before, p.risk || {}));
+      ap.risk = after;
+      const changed = before.maxSectorWeight !== after.maxSectorWeight
+        || before.minAvgAmount !== after.minAvgAmount;
+      if (changed) {
+        msg = msg || ('风控已更新：板块上限 ' + Math.round(after.maxSectorWeight * 100)
+          + '%，流动性门槛 ' + (after.minAvgAmount > 0 ? after.minAvgAmount.toFixed(0) + ' 元' : '不启用') + '。');
+      }
+    }
+
+    if (p.enabled !== undefined) {
+      if (p.enabled) {
+        if (!ap.templateId) ap.templateId = 'momentum';
+        if (!AP || !AP.TEMPLATE_BY_ID[ap.templateId]) ap.templateId = 'momentum';
+        ap.enabled = true;
+        ap.status = 'armed';
+        ap.lastRebalanceDay = -1;       // 开启后首次结算就调仓
+        msg = m.name + ' 已启用智能托管（' + AP.TEMPLATE_BY_ID[ap.templateId].name + '）。';
+      } else {
+        ap.enabled = false;
+        ap.status = 'idle';
+        msg = m.name + ' 已关闭智能托管，持仓保留、不再自动调仓。';
+      }
+    }
+
+    return { ok: true, msg: msg || '设置已更新。', autoPilot: ap };
+  }
+
+  // 供 UI 展示的自动驾驶状态摘要
+  function autoPilotStatus(state, memberId) {
+    const m = state.members.find(x => x.id === memberId);
+    if (!m) return { ok: false, msg: '找不到该队员。' };
+    const ap = ensureAutoPilot(m);
+    const tpl = ap.templateId && AP ? AP.TEMPLATE_BY_ID[ap.templateId] : null;
+    const nav = accountValue(state, m);
+    const paused = ap.enabled && nav <= C.liquidationNav * C.capitalPerMember;
+    return {
+      ok: true,
+      enabled: !!ap.enabled,
+      templateId: ap.templateId || '',
+      templateName: tpl ? tpl.name : '',
+      templateDesc: tpl ? tpl.desc : '',
+      style: tpl ? tpl.style : '',
+      freqLabel: tpl && AP ? (AP.REBALANCE_LABEL[tpl.rebalanceFreq] || tpl.rebalanceFreq) : '',
+      topN: tpl ? tpl.topN : 0,
+      weightMode: tpl ? tpl.weightMode : '',
+      status: paused ? 'paused' : ap.status,
+      paused,
+      lastRebalanceDate: ap.lastRebalanceDate || '',
+      rebalanceCount: ap.rebalanceCount || 0,
+      totalTrades: ap.totalTrades || 0,
+      totalTurnover: ap.totalTurnover || 0,
+      lastReport: ap.lastReport || null,
+      customParams: ap.customParams || {}
+    };
+  }
+
+  /**
+   * 生成一次调仓计划（不落盘、不交易）。UI 的「预览」与 executeAutoPilot 共用。
+   * @param {Object} panelByCode { code: klines[] }
+   * @returns {{ ok, msg, plan, sel, template, report }}
+   */
+  function buildAutoPilotPlan(state, memberId, panelByCode, opts) {
+    const o = opts || {};
+    if (!AP) return { ok: false, msg: '军师模块未加载。' };
+    const m = state.members.find(x => x.id === memberId);
+    if (!m) return { ok: false, msg: '找不到该队员。' };
+    if (m.status !== 'active') return { ok: false, msg: '该队员不在队中。' };
+    const ap = ensureAutoPilot(m);
+    if (!ap.enabled) return { ok: false, msg: '该队员尚未启用智能托管。' };
+    if (!ap.templateId) return { ok: false, msg: '请先选择一位军师。' };
+    if (ap.status === 'stopped') return { ok: false, msg: '智能托管已停止。' };
+    if (!state.snapshot) return { ok: false, msg: '尚未获取行情，请先刷新行情。' };
+    if (state.settledDates.includes(state.snapshot.tradeDate)) {
+      return { ok: false, msg: '本交易日已结算，请等待下一交易日行情。' };
+    }
+
+    const nav = accountValue(state, m);
+    if (nav <= C.liquidationNav * C.capitalPerMember) {
+      ap.status = 'paused';
+      return { ok: false, msg: '组合净值已跌破清盘线 ' + C.liquidationNav.toFixed(2) + '，智能托管已暂停。' };
+    }
+
+    const tplRes = AP.normalizeTemplate(ap.templateId, ap.customParams);
+    if (!tplRes.template) return { ok: false, msg: '未知军师模板。' };
+    const tpl = tplRes.template;
+
+    if (!o.force && !AP.shouldRebalance({
+      rebalanceFreq: tpl.rebalanceFreq,
+      lastRebalanceDay: ap.lastRebalanceDay,
+      settledCount: state.settledCount
+    })) {
+      return { ok: false, skipped: true, msg: '未到调仓日（' + (AP.REBALANCE_LABEL[tpl.rebalanceFreq] || '') + '调仓）。' };
+    }
+
+    const panel = panelByCode || {};
+    // 风控：板块集中度上限 + 流动性门槛（默认值来自 AP.emptyAutoPilot().risk）
+    const risk = AP.normalizeRisk(ap.risk);
+    const sectors = {};
+    const amounts = {};
+    // 基本面因子：PE/PB 就在行情快照里（腾讯 p[39]/p[46]、东财 f9/f23），零额外请求。
+    // 之前误判为「拿不到」，导致质量/价值模板只能降级到技术因子——这里补上。
+    const fundamented = {};
+    let fundCount = 0;
+    for (const code of Object.keys(panel)) {
+      const entry = panel[code];
+      const q = state.snapshot.stocks[code];
+      const f = {};
+      if (q) {
+        const pe = Number(q.pe), pb = Number(q.pb);
+        if (isFinite(pe) && pe > 0) f.pe_ttm = pe;
+        if (isFinite(pb) && pb > 0) f.pb = pb;
+      }
+      if (Object.keys(f).length) fundCount++;
+      const fund = Object.keys(f).length ? f : null;
+      fundamented[code] = Array.isArray(entry)
+        ? { klines: entry, fundamentals: fund }
+        : Object.assign({}, entry, { fundamentals: fund });
+      const meta = stockByCode(code);
+      // 板块分组优先用「真实行业」（更细、更贴近相关性），退回游戏板块。
+      // 但「其他/综合/次新股」这类垃圾桶不能当作同一板块去封顶——
+      // 那会把一堆互不相关的股票当成一个板块限额，属于误伤。
+      const bucket = meta && (meta.industry || meta.sector);
+      if (bucket && !/^(其他|其它|综合|综合行业|其它行业|次新股|未知)$/.test(String(bucket))) {
+        sectors[code] = bucket;
+      }
+      const qq = state.snapshot.stocks[code];
+      if (qq && qq.amount > 0) amounts[code] = qq.amount;
+    }
+    const riskOpts = {
+      sectors,
+      maxSectorWeight: risk.maxSectorWeight,
+      minAvgAmount: risk.minAvgAmount,
+      amounts,
+      maxNames: C.maxPositions   // 选股阶段就遵守持仓只数上限，避免选得多却买不全
+    };
+    // 板块覆盖率：数据缺失时板块上限会自动失效，必须在说明书里说清楚，
+    // 否则用户会以为风控生效了其实没有。
+    const sectorKnown = Object.keys(sectors).length;
+    const panelCodes = Object.keys(panel).length;
+    const sectorCoverage = panelCodes ? round4(sectorKnown / panelCodes) : 0;
+    const fundamentalCoverage = panelCodes ? round4(fundCount / panelCodes) : 0;
+
+    const sellSel = AP.selectCandidates(fundamented, tpl, riskOpts);
+    if (!sellSel.ok) return { ok: false, msg: '选股失败：' + (sellSel.reason || '因子数据不足') };
+
+    const prices = {};
+    for (const code of Object.keys(panel)) {
+      const q = state.snapshot.stocks[code];
+      if (q && q.price > 0) prices[code] = q.price;
+    }
+    const holdings = positionsOf(m).map(p => ({
+      code: p.code, qty: p.qty, sellableQty: sellableQty(state, m, p.code)
+    }));
+
+    const plan = AP.planRebalance({
+      holdings, prices,
+      targetWeights: sellSel.weights,
+      cash: m.cash,
+      nav,
+      lotSize: C.lotSize,
+      maxPosition: tpl.maxPosition,
+      maxTurnover: tpl.maxTurnover,
+      maxPositions: C.maxPositions,
+      minLotValue: nav * 0.01,
+      feeReserve: 0.02,
+      sectors,
+      amounts,
+      minAvgAmount: risk.minAvgAmount
+    });
+
+    const cost = AP.estimateCost(plan.orders, {
+      commissionRate: C.commissionRate, stampTaxRate: C.stampTaxRate
+    });
+
+    // 说明书里的因子快照：取前 20 名的原始值与截面 Z 分数
+    const factorSnapshot = {};
+    for (const row of sellSel.ranked.slice(0, 20)) {
+      const rawRow = {};
+      const zRow = {};
+      for (const name of sellSel.resolved.factorUsed) {
+        if (sellSel.panelResult.raw[name]) rawRow[name] = sellSel.panelResult.raw[name][row.symbol];
+        if (sellSel.panelResult.z[name]) zRow[name] = sellSel.panelResult.z[name][row.symbol];
+      }
+      factorSnapshot[row.symbol] = {
+        rank: row.rank, score: row.score, raw: rawRow, z: zRow,
+        name: (stockByCode(row.symbol) || {}).name || row.symbol
+      };
+    }
+
+    const report = {
+      date: state.snapshot.tradeDate,
+      dayIndex: state.settledCount,
+      memberId, memberName: m.name,
+      templateId: tpl.id, templateName: tpl.name, templateStyle: tpl.style,
+      rebalanceFreq: tpl.rebalanceFreq,
+      weightMode: sellSel.weightMode,
+      weightNote: sellSel.weightNote,
+      universeSize: sellSel.universeSize,
+      factorUsed: sellSel.resolved.factorUsed,
+      degraded: !!sellSel.degraded,
+      degradeReason: sellSel.degradeReason || '',
+      risk: { maxSectorWeight: risk.maxSectorWeight, minAvgAmount: risk.minAvgAmount },
+      sectorCoverage,
+      fundamentalCoverage,
+      factorSnapshot,
+      selected: sellSel.selected.map(x => x.symbol),
+      targetWeights: sellSel.weights,
+      turnover: plan.turnover,
+      cashBefore: plan.cashBefore,
+      cashAfter: plan.cashAfter,
+      nav: plan.nav,
+      expectedCost: cost.total,
+      fees: cost,
+      diagnostics: plan.diagnostics,
+      orders: plan.orders.map(x => Object.assign({}, x, { ok: null, msg: '' }))
+    };
+
+    return { ok: true, plan, sel: sellSel, template: tpl, report, nav, prices };
+  }
+
+  /**
+   * 执行一次自动驾驶调仓：选股 → 规划 → 走真实 tradeBuy/tradeSell 落盘 → 存说明书。
+   * 成交规则与手动交易完全一致（T+1、涨跌停、佣金、持仓只数上限）。
+   */
+  function executeAutoPilot(state, memberId, panelByCode, opts) {
+    const built = buildAutoPilotPlan(state, memberId, panelByCode, opts);
+    if (!built.ok) return built;
+
+    const m = state.members.find(x => x.id === memberId);
+    const ap = ensureAutoPilot(m);
+    const tplId = built.template.id;
+    const report = built.report;
+    let okCount = 0;
+
+    for (const order of report.orders) {
+      // 卖出前先记下加权成本，成交后才能算已实现盈亏
+      let avgCost = null;
+      if (order.side === 'sell') {
+        const pos = positionsOf(m).find(p => p.code === order.code);
+        avgCost = pos ? pos.cost : null;
+      }
+      const r = order.side === 'sell'
+        ? tradeSell(state, memberId, order.code, order.lots)
+        : tradeBuy(state, memberId, order.code, order.lots);
+      order.ok = !!r.ok;
+      order.msg = r.msg || '';
+      if (!r.ok) {
+        report.diagnostics.push({ code: order.code, type: 'warn', reason: '执行失败：' + (r.msg || '') });
+        continue;
+      }
+      okCount++;
+      // 把流水标记为自动驾驶，供归因与成就统计区分手动/自动
+      const trade = state.trades[state.trades.length - 1];
+      if (trade) {
+        trade.auto = true;
+        trade.autoTemplate = tplId;
+        trade.autoDate = state.snapshot.tradeDate;
+        const fee = Number(trade.fee) || 0;
+        ap.stats.tradedValue = round2((ap.stats.tradedValue || 0) + Math.abs(order.value));
+        ap.stats.fees = round2((ap.stats.fees || 0) + fee);
+        if (order.side === 'sell' && avgCost != null) {
+          const gain = round2((Number(order.price) - avgCost) * order.qty - fee);
+          ap.stats.realized = round2((ap.stats.realized || 0) + gain);
+          if (gain > 0) ap.stats.wins = (ap.stats.wins || 0) + 1;
+          else ap.stats.losses = (ap.stats.losses || 0) + 1;
+          order.realized = gain;
+        }
+      }
+    }
+
+    ap.lastRebalanceDay = state.settledCount;
+    ap.lastRebalanceDate = state.snapshot.tradeDate;
+    ap.rebalanceCount = (ap.rebalanceCount || 0) + 1;
+    ap.totalTrades = (ap.totalTrades || 0) + okCount;
+    ap.totalTurnover = round4((ap.totalTurnover || 0) + report.turnover);
+    ap.status = 'armed';
+    report.executed = okCount;
+    report.planned = report.orders.length;
+    ap.lastReport = report;
+
+    // 调仓日志时间线（新的在前，最多 HISTORY_LIMIT 条）
+    // 注意：只存轻量字段。factorSnapshot 已经在 lastReport 里有一份，
+    // 历史里再存 30 份会让存档膨胀几百 KB，而日志 UI 也用不到它。
+    if (AP && AP.HISTORY_LIMIT) {
+      ap.history = Array.isArray(ap.history) ? ap.history : [];
+      avpHistoryUnshift(ap, {
+        date: report.date, dayIndex: report.dayIndex,
+        templateId: report.templateId, templateName: report.templateName,
+        selected: report.selected, targetWeights: report.targetWeights,
+        orders: report.orders.map(o => ({
+          code: o.code, side: o.side, qty: o.qty, lots: o.lots,
+          price: o.price, value: o.value, reason: o.reason,
+          ok: o.ok, msg: o.msg, realized: o.realized == null ? null : o.realized
+        })),
+        turnover: report.turnover, expectedCost: report.expectedCost,
+        nav: report.nav, cashBefore: report.cashBefore, cashAfter: report.cashAfter,
+        degraded: report.degraded,
+        factorUsed: report.factorUsed,
+        executed: okCount, planned: report.orders.length,
+        diagnostics: (report.diagnostics || []).slice(0, 12)
+      }, AP.HISTORY_LIMIT);
+    }
+
+    const cashNow = round2(m.cash);
+    report.cashAfter = cashNow;
+
+    return {
+      ok: true, report,
+      msg: m.name + ' 军师调仓完成：计划 ' + report.orders.length + ' 笔，成交 ' + okCount
+        + ' 笔，换手 ' + (report.turnover * 100).toFixed(1) + '%。'
+    };
+  }
+
+  // 历史入栈（新的在前，超限截断）
+  function avpHistoryUnshift(ap, item, limit) {
+    const arr = Array.isArray(ap.history) ? ap.history : [];
+    arr.unshift(item);
+    if (arr.length > limit) arr.length = limit;
+    ap.history = arr;
+  }
+
+  /**
+   * 自动驾驶贡献归因：把「自动调仓创造了多少」从总净值变化里拆出来。
+   * 说明：realized 为自动卖出的已实现盈亏（已扣卖出费用）；
+   *       unrealized 为当前仍持有的自动建仓标的的浮动盈亏（按快照价估算）。
+   */
+  function autoPilotAttribution(state, memberId) {
+    const m = state.members.find(x => x.id === memberId);
+    if (!m) return null;
+    const ap = ensureAutoPilot(m);
+    const st = ap.stats || {};
+    const snap = state.snapshot;
+
+    // 当前持仓中，由自动调仓买入的部分（按 lot 上的标记无法区分，改为按标的是否在最近说明书里统计）
+    let unrealized = 0;
+    let autoHeld = 0;
+    const lastSel = (ap.lastReport && ap.lastReport.selected) || [];
+    for (const pos of positionsOf(m)) {
+      if (lastSel.indexOf(pos.code) < 0) continue;
+      const q = snap && snap.stocks[pos.code] ? snap.stocks[pos.code].price : pos.cost;
+      unrealized += (q - pos.cost) * pos.qty;
+      autoHeld += pos.qty * q;
+    }
+
+    const trades = (state.trades || []).filter(t => t.memberId === m.id && t.auto);
+    const autoTurnover = trades.reduce((s, t) => s + Math.abs(t.qty * t.price), 0);
+    const totalTrades = (state.trades || []).filter(t => t.memberId === m.id).length;
+
+    return {
+      memberId, memberName: m.name,
+      enabled: !!ap.enabled,
+      templateName: (ap.lastReport && ap.lastReport.templateName) || '',
+      realized: round2(st.realized || 0),
+      unrealized: round2(unrealized),
+      total: round2((st.realized || 0) + unrealized),
+      fees: round2(st.fees || 0),
+      wins: st.wins || 0,
+      losses: st.losses || 0,
+      winRate: (st.wins || 0) + (st.losses || 0) > 0
+        ? round2((st.wins || 0) / ((st.wins || 0) + (st.losses || 0)) * 100) : null,
+      autoTradeCount: trades.length,
+      totalTradeCount: totalTrades,
+      autoShare: totalTrades ? round2(trades.length / totalTrades * 100) : 0,
+      autoTurnover: round2(autoTurnover),
+      autoHeldValue: round2(autoHeld),
+      rebalanceCount: ap.rebalanceCount || 0
+    };
+  }
+
+  // 全队自动驾驶贡献汇总（供战报/复盘使用）
+  function autoPilotAttributionAll(state) {
+    const rows = [];
+    for (const m of state.members) {
+      if (m.status !== 'active') continue;
+      const a = autoPilotAttribution(state, m.id);
+      if (a) rows.push(a);
+    }
+    const total = rows.reduce((s, r) => s + r.total, 0);
+    const enabledCount = rows.filter(r => r.enabled).length;
+    return {
+      rows,
+      total: round2(total),
+      enabledCount,
+      activeCount: rows.length,
+      realized: round2(rows.reduce((s, r) => s + r.realized, 0)),
+      unrealized: round2(rows.reduce((s, r) => s + r.unrealized, 0)),
+      fees: round2(rows.reduce((s, r) => s + r.fees, 0))
+    };
+  }
+
+  // 调仓日志时间线
+  function autoPilotHistory(state, memberId, limit) {
+    const m = state.members.find(x => x.id === memberId);
+    if (!m) return [];
+    const ap = ensureAutoPilot(m);
+    const arr = Array.isArray(ap.history) ? ap.history : [];
+    const n = Math.max(1, Math.round(Number(limit) || 20));
+    return arr.slice(0, n);
+  }
+
+  // 对所有已启用托管的出战队员依次调仓
+  function runAutoPilots(state, panelByCode, opts) {
+    const out = [];
+    for (const m of activeMembers(state)) {
+      const ap = ensureAutoPilot(m);
+      if (!ap.enabled) continue;
+      const r = executeAutoPilot(state, m.id, panelByCode, opts);
+      out.push({ memberId: m.id, memberName: m.name, ...r });
+    }
+    const ran = out.filter(x => x.ok).length;
+    return {
+      ok: true,
+      ran,
+      total: out.length,
+      results: out,
+      msg: out.length ? ('军师托管：' + ran + ' / ' + out.length + ' 名队员完成调仓。') : '没有队员启用智能托管。'
+    };
+  }
+
   return {
     C, D, createGame, createMember, renameMember, toggleActive, reviveMember,
     setStance, setFormation, setCaptain, upgradeTech, setHotSectors, techCost,
@@ -1687,6 +2202,10 @@
     tradeBuyWithMeta, rarityOf, rarityAll, RARITY_TIERS,
     createReplay, replayBuy, replaySell, replayNav,
     claimDailyLogin, localDateKey,
+    // 军师自动驾驶
+    ensureAutoPilot, autoPilotUniverse, setAutoPilot, autoPilotStatus,
+    buildAutoPilotPlan, executeAutoPilot, runAutoPilots,
+    autoPilotAttribution, autoPilotAttributionAll, autoPilotHistory,
     navStr, signed, round2, round4, clamp
   };
 });

@@ -14,12 +14,14 @@
 """
 import hashlib
 import json
+import math
 import re
 import sys
 import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -49,7 +51,7 @@ INDEX_NAMES = {
 }
 MARKET_CACHE = {"ts": 0, "data": None}   # /api/market 短缓存，避免频繁重建快照
 
-QUOTE_FIELDS = "f1,f2,f3,f4,f12,f13,f14,f18,f20,f21"
+QUOTE_FIELDS = "f1,f2,f3,f4,f6,f9,f12,f13,f14,f18,f20,f21,f23"
 KLINE_FIELDS1 = "f1,f2,f3,f4,f5,f6"
 KLINE_FIELDS2 = "f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61"
 
@@ -82,6 +84,22 @@ INDUSTRY_SECTOR_RULES = [
     ("建筑装饰", "中特估"), ("建筑", "中特估"),
     ("煤炭", "红利"), ("电力", "红利"), ("公用事业", "红利"), ("交运", "红利"),
     ("交通运输", "红利"), ("物流", "红利"), ("钢铁", "红利"), ("有色", "红利"),
+    # ---- 新浪行业分类（49 个粗分类）→ 游戏板块 ----
+    # 东财行业名更细（如「白酒Ⅱ」），上面的规则优先；这里补新浪那套粗名字。
+    ("酿酒", "消费"), ("生物制药", "医药"), ("医疗器械", "医药"),
+    ("电子信息", "芯片"), ("电子器件", "芯片"),
+    ("传媒娱乐", "软件"), ("环保", "新能源"), ("发电设备", "新能源"),
+    ("汽车制造", "新能源"), ("机械行业", "中特估"),
+    ("建筑建材", "中特估"), ("公路桥梁", "红利"), ("供水供气", "红利"),
+    ("商业百货", "消费"), ("酒店旅游", "消费"), ("服装鞋类", "消费"),
+    ("纺织行业", "消费"), ("家具", "消费"), ("陶瓷", "消费"),
+    ("农林牧渔", "消费"), ("农药化肥", "消费"),
+    ("化工行业", "其他"), ("化纤行业", "其他"), ("塑料制品", "其他"),
+    ("玻璃行业", "其他"), ("水泥行业", "其他"), ("船舶制造", "其他"),
+    ("飞机制造", "其他"), ("摩托车", "其他"), ("仪器仪表", "其他"),
+    ("纺织机械", "其他"), ("物资外贸", "其他"), ("开发区", "其他"),
+    ("综合行业", "其他"), ("其它行业", "其他"), ("次新股", "其他"),
+    ("房地产", "其他"),
 ]
 A_STOCK_RE = re.compile(r"^(60|68|00|30)\d{4}$")
 
@@ -112,40 +130,210 @@ def board_of(code):
     return "main"
 
 
-def em_industry_map(secids):
-    """批量取东财行业分类 f100，返回 {纯代码: 原始行业名}。"""
-    if not secids:
-        return {}
-    url = ("https://push2.eastmoney.com/api/qt/ulist.np/get"
-           "?fltt=2&secids=%s&fields=f12,f100" % ",".join(secids))
-    try:
-        raw = fetch_json(url, ttl=600)
-    except Exception:
-        return {}
-    diff = ((raw.get("data") or {}).get("diff")) or []
-    if isinstance(diff, dict):
-        diff = list(diff.values())
+INDUSTRY_CACHE_KEY = "all-a"
+INDUSTRY_TTL = 7 * 24 * 3600   # 行业分类一周更新一次足够（成分与行业极少变动）
+# 东财 clist（快，但本环境常被限流）与新浪行业节点（49 个行业、分页稳）互为备份
+INDUSTRY_MARKETS = ["m:1+t:2", "m:0+t:6", "m:0+t:80", "m:1+t:23"]
+SINA_INDUSTRY_LIST_URL = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
+SINA_INDUSTRY_MAX_PAGES = 6
+
+
+def industry_map_cached():
+    """只读磁盘缓存的全 A 股行业映射 {code: 行业名}；没有就返回 {}（绝不阻塞请求）。"""
+    hit = _disk_read("industry", INDUSTRY_CACHE_KEY, INDUSTRY_TTL)
+    if hit and isinstance(hit[1], dict):
+        return hit[1]
+    return {}
+
+
+def _build_industry_map_sina():
+    """新浪行业节点：先取 49 个行业清单，再逐行业分页拉成分股。
+    比东财慢（约 50~100 次请求）但稳定，只在后台预热里跑。"""
     out = {}
-    for item in diff:
-        code = str(item.get("f12") or "")
-        if code:
-            out[code] = str(item.get("f100") or "")
+    try:
+        txt = fetch_text(SINA_INDUSTRY_LIST_URL, ttl=86400, encoding="gbk")
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        log("新浪行业列表拉取失败: %s" % str(e)[:80])
+        return out
+    # 形如 "new_blhy":"new_blhy,玻璃行业,19,..." → node=new_blhy, name=玻璃行业
+    industries = []
+    for m in re.finditer(r'"([a-z0-9_]+)"\s*:\s*"([a-z0-9_]+),([^,]+),', txt):
+        node, name = m.group(2), m.group(3).strip()
+        if node and name:
+            industries.append((node, name))
+    if not industries:
+        log("新浪行业列表解析为空")
+        return out
+    log("新浪行业清单：%d 个行业，开始拉成分股…" % len(industries))
+    for node, name in industries:
+        for page in range(1, SINA_INDUSTRY_MAX_PAGES + 1):
+            url = SINA_NODE_URL.format(page=page, node=node)
+            try:
+                raw = fetch_json(url, ttl=86400)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                break
+            if not raw:
+                break
+            for x in raw:
+                code = str(x.get("code") or "")
+                if re.fullmatch(r"\d{6}", code):
+                    out[code] = name
+            if len(raw) < 100:
+                break
+            time.sleep(0.15)
     return out
 
 
-def stock_search(keyword):
-    """全市场A股联想（东财 suggest），仅保留沪深主板/科创/创业板个股。"""
-    kw = (keyword or "").strip()
-    if not kw:
-        return {"items": []}
+def _build_industry_map_em():
+    """东财 clist 分页：请求少、速度快，但本环境常被限流。"""
+    out = {}
+    for fs in INDUSTRY_MARKETS:
+        for page in range(1, 61):     # 单板块最多 60 页 × 100 = 6000 只
+            url = ("https://push2.eastmoney.com/api/qt/clist/get"
+                   "?pn=%d&pz=100&po=0&fid=f12&fs=%s&fields=f12,f100" % (page, fs))
+            try:
+                raw = fetch_json(url, ttl=600)
+            except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+                break                  # 该板块放弃，继续下一个
+            data = raw.get("data") or {}
+            diff = data.get("diff") or []
+            if isinstance(diff, dict):
+                diff = list(diff.values())
+            if not diff:
+                break
+            for item in diff:
+                code = str(item.get("f12") or "")
+                ind = str(item.get("f100") or "")
+                if code and ind and ind != "-":
+                    out[code] = ind
+            if len(diff) < 100:
+                break
+            time.sleep(0.15)
+    return out
+
+
+def build_industry_map():
+    """建立全 A 股「个股 → 行业」映射并落盘。
+    先用东财（快），**覆盖不足就退新浪**（慢但稳）；两者都失败就返回空，调用方降级。
+
+    注意：东财接口失败时 fetch_json 会回退到陈旧磁盘缓存，可能拿到一份不完整的老数据，
+    所以不能只看「有没有拿到」，必须看「覆盖够不够全」（A 股约 5300 只）。
+    """
+    A_SHARE_MIN_COVERAGE = 3000
+    out = _build_industry_map_em()
+    if len(out) < A_SHARE_MIN_COVERAGE:
+        log("东财行业映射覆盖不足（%d 只 < %d），改用新浪行业节点兜底…"
+            % (len(out), A_SHARE_MIN_COVERAGE))
+        sina = _build_industry_map_sina()
+        # 取并集而不是互相替换：东财分类更细（白酒Ⅱ），新浪覆盖更广
+        merged = dict(sina)
+        merged.update(out)
+        if len(merged) > len(out):
+            out = merged
+            log("合并东财+新浪后行业映射：%d 只" % len(out))
+    if len(out) > 200:
+        _disk_write("industry", INDUSTRY_CACHE_KEY, out)
+        log("行业映射已更新：%d 只" % len(out))
+    else:
+        log("行业映射拉取不完整（%d 只），本次不落盘" % len(out))
+    return out
+
+
+def warm_industry_map_in_background():
+    """启动后在后台线程预热行业映射，避免首个 /api/universe 请求被上游拖慢。"""
+    if industry_map_cached():
+        return
+
+    def run():
+        try:
+            build_industry_map()
+        except Exception as e:     # noqa: BLE001 预热失败不影响任何主流程
+            log("行业映射预热失败: %s" % str(e)[:100])
+
+    t = threading.Thread(target=run, name="industry-warmer", daemon=True)
+    t.start()
+
+
+def em_industry_map(secids):
+    """返回 {纯代码: 原始行业名}：**只查磁盘缓存**，不在请求路径上访问上游。
+    缓存由启动时的后台预热线程填充；未命中就返回空，调用方按「板块未知」处理。"""
+    if not secids:
+        return {}
+    cached = industry_map_cached()
+    if not cached:
+        return {}
+    out = {}
+    for secid in secids:
+        code = str(secid).split(".", 1)[-1]
+        if code in cached:
+            out[code] = cached[code]
+    return out
+
+
+def attach_sectors(items):
+    """给 [{code,...}] 补 sector 字段（东财行业 → 游戏板块）；拿不到就留空，绝不编造。"""
+    if not items:
+        return items
+    secids = []
+    for it in items:
+        code = str(it.get("code") or "")
+        if code:
+            secids.append(("1." if code.startswith("6") else "0.") + code)
+    industries = em_industry_map(secids)
+    filled = 0
+    for it in items:
+        if it.get("sector"):
+            continue
+        ind = industries.get(str(it.get("code") or ""), "")
+        if ind:
+            it["industry"] = ind
+            it["sector"] = map_industry(ind)
+            filled += 1
+    if filled:
+        log("已补板块信息：%d / %d 只" % (filled, len(items)))
+    return items
+
+
+TX_SUGGEST_URL = "https://smartbox.gtimg.cn/s3/?v=2&q=%s&t=all"
+
+
+def _tx_suggest(kw):
+    """腾讯智能提示（主源）。返回 [{code,name,market}]。
+    响应形如 v_hint="sh~600519~\\u8d35\\u5dde\\u8305\\u53f0~gzmt~GP-A^..."
+    字段：市场~代码~名称(unicode 转义)~拼音~类型，GP-A 为 A 股。"""
+    txt = fetch_text(TX_SUGGEST_URL % quote(kw), ttl=600, encoding="utf-8")
+    m = re.search(r'v_hint="(.*)"', txt)
+    body = m.group(1) if m else ""
+    out = []
+    for chunk in body.split("^"):
+        if not chunk:
+            continue
+        parts = chunk.split("~")
+        if len(parts) < 5:
+            continue
+        mk, code, raw_name, _pinyin, typ = parts[0], parts[1], parts[2], parts[3], parts[4]
+        if typ != "GP-A" or not A_STOCK_RE.fullmatch(code):
+            continue
+        try:
+            name = raw_name.encode("utf-8").decode("unicode_escape")
+        except (UnicodeDecodeError, UnicodeEncodeError):
+            name = raw_name
+        if re.search(r"ST|退|PT", name, re.I):
+            continue
+        out.append({
+            "code": code, "name": name,
+            "market": "SH" if mk == "sh" else "SZ"
+        })
+    return out
+
+
+def _em_suggest(kw):
+    """东财联想（备用源）。"""
     url = ("https://searchapi.eastmoney.com/api/suggest/get"
            "?input=%s&type=14&token=74kEBF4zdiDMiy&count=30" % quote(kw))
-    try:
-        raw = fetch_json(url, ttl=600)
-    except Exception as e:
-        return {"items": [], "error": "搜索服务暂不可用：" + str(e)[:80]}
+    raw = fetch_json(url, ttl=600)
     table = ((raw.get("QuotationCodeTable") or {}).get("Data")) or []
-    items = []
+    out = []
     for x in table:
         code = str(x.get("Code") or "")
         name = str(x.get("Name") or "")
@@ -153,20 +341,51 @@ def stock_search(keyword):
             continue
         if re.search(r"ST|退|PT", name, re.I):
             continue
-        market = "SH" if code.startswith("6") else "SZ"
+        out.append({"code": code, "name": name,
+                    "market": "SH" if code.startswith("6") else "SZ"})
+    return out
+
+
+def stock_search(keyword):
+    """全市场 A 股联想：**腾讯智能提示为主源**，东财仅作兜底。
+    仅保留沪深主板/科创/创业板个股，剔除 ST/退市/PT。"""
+    kw = (keyword or "").strip()
+    if not kw:
+        return {"items": []}
+
+    source = "tencent-smartbox"
+    rows = []
+    try:
+        rows = _tx_suggest(kw)
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        log("腾讯搜索失败，回退东财: %s" % str(e)[:80])
+    if not rows:
+        try:
+            rows = _em_suggest(kw)
+            source = "eastmoney-suggest"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            return {"items": [], "error": "搜索服务暂不可用：" + str(e)[:80]}
+
+    items = []
+    seen = set()
+    for r in rows:
+        if r["code"] in seen:
+            continue
+        seen.add(r["code"])
         items.append({
-            "code": code, "name": name, "market": market,
-            "board": board_of(code), "sector": "", "industry": "", "tag": ""
+            "code": r["code"], "name": r["name"], "market": r["market"],
+            "board": board_of(r["code"]), "sector": "", "industry": "", "tag": ""
         })
         if len(items) >= 12:
             break
+
     secids = [("1." if it["market"] == "SH" else "0.") + it["code"] for it in items]
     industries = em_industry_map(secids)
     for it in items:
         it["industry"] = industries.get(it["code"], "")
         it["sector"] = map_industry(it["industry"]) if it["industry"] else "其他"
         it["tag"] = it["sector"]
-    return {"items": items, "source": "eastmoney-suggest"}
+    return {"items": items, "source": source}
 
 
 def log(msg):
@@ -552,7 +771,13 @@ def get_quotes_tx(secids):
                 "prevClose": prev_close,
                 "change": num(p[31]),
                 "amount": num(p[37]) * 10000,   # 万元 → 元
-                "quoteTime": p[30]
+                "quoteTime": p[30],
+                # 基本面快照（腾讯快照本身就带，零额外请求）：
+                # p[39] 市盈率(TTM)、p[46] 市净率、p[44] 总市值(亿元)、p[38] 换手率(%)
+                "pe": num(p[39]) if len(p) > 39 else 0,
+                "pb": num(p[46]) if len(p) > 46 else 0,
+                "mcap": (num(p[44]) * 1e8) if len(p) > 44 else 0,
+                "turnoverRate": num(p[38]) if len(p) > 38 else 0
             }
     return out
 
@@ -599,7 +824,14 @@ def get_quotes_em(secids):
         out[sym] = {
             "code": code, "name": item.get("f14", ""), "price": price,
             "chgPct": chgPct, "prevClose": prevClose,
-            "change": num(item.get("f4")), "amount": num(item.get("f6") or item.get("f20"))
+            "change": num(item.get("f4")),
+            # f6 = 成交额（原来误用 f20 总市值当成交额，会让流动性门槛判断失真）
+            "amount": num(item.get("f6")),
+            # 基本面快照：f9 市盈率(动态)、f23 市净率、f20 总市值
+            "pe": num(item.get("f9")),
+            "pb": num(item.get("f23")),
+            "mcap": num(item.get("f20")),
+            "turnoverRate": 0
         }
     return out
 
@@ -991,10 +1223,251 @@ def build_snapshot():
     }
 
 
+# ===== 自动选股 Phase 0：横截面因子接口 =====
+# 公式定义与 js/factors.js 的 FACTOR_DEFS 一一对应。
+# 分工：服务端只产出「原始因子值」（避免两套截面实现产生浮点漂移），
+# 去极值 / Z-score / 分位排名 / 市值中性化统一由前端 js/factors.js 完成。
+FACTOR_META = {
+    "momentum_20": {"label": "20日动量", "direction": 1, "minBars": 21},
+    "momentum_60": {"label": "60日动量", "direction": 1, "minBars": 61},
+    "turnover_20": {"label": "20日量能活跃度", "direction": 1, "minBars": 20},
+    "volatility_20": {"label": "20日年化波动", "direction": -1, "minBars": 21},
+    "downside_risk_20": {"label": "20日下行风险", "direction": -1, "minBars": 21},
+    "sharpe_60": {"label": "60日夏普", "direction": 1, "minBars": 61},
+    "rsi_14": {"label": "RSI(14)", "direction": -1, "minBars": 30},
+    "short_reversal_5": {"label": "5日反转(超跌为正)", "direction": 1, "minBars": 6},
+    "money_flow_20": {"label": "20日资金流向", "direction": 1, "minBars": 20},
+}
+FACTOR_TRADING_DAYS = 250
+FACTOR_MAX_CODES = 80      # 单次最多标的数；腾讯K线全局限速约 5 req/s，全市场由前端分页
+FACTOR_CACHE_TTL = 300     # 原始因子短缓存 5 分钟（日频因子，盘中不影响排序）
+FACTOR_KLINES_LIMIT = 130  # 覆盖 momentum_60 与 60 日量能窗口，留足预热
+FACTOR_FETCH_WORKERS = 4   # 并发取数线程数
+
+
+def _f_clean(klines):
+    """过滤 close<=0 / 非数值的脏 K 线。"""
+    out = []
+    for k in klines or []:
+        try:
+            c = float((k or {}).get("close") or 0)
+        except (TypeError, ValueError):
+            continue
+        if c > 0:
+            out.append(k)
+    return out
+
+
+def _f_mean(vals):
+    vals = [v for v in vals if v is not None]
+    return (sum(vals) / len(vals)) if vals else None
+
+
+def _f_stdev(vals):
+    vals = [v for v in vals if v is not None]
+    if len(vals) < 2:
+        return None
+    m = sum(vals) / len(vals)
+    return math.sqrt(sum((v - m) ** 2 for v in vals) / (len(vals) - 1))
+
+
+def _f_returns(ks):
+    out = []
+    for i in range(1, len(ks)):
+        a = num(ks[i - 1].get("close"))
+        b = num(ks[i].get("close"))
+        out.append(b / a - 1 if a > 0 else 0.0)
+    return out
+
+
+def _f_ret_over(ks, n):
+    closes = [num(k.get("close")) for k in ks]
+    if len(closes) < n + 1:
+        return None
+    a, b = closes[-1 - n], closes[-1]
+    if a <= 0 or b <= 0:
+        return None
+    return b / a - 1
+
+
+def _f_rsi(ks, period):
+    """Wilder RSI，种子与 js/indicators.js 的 TA.rsi 完全一致（从第 2 个收益起算）。"""
+    closes = [num(k.get("close")) for k in ks]
+    if len(closes) <= period + 1:
+        return None
+    gains, losses = [], []
+    for i in range(1, len(closes)):
+        d = closes[i] - closes[i - 1]
+        gains.append(max(d, 0.0))
+        losses.append(max(-d, 0.0))
+    if len(gains) <= period:
+        return None
+    ag = sum(gains[1:period + 1]) / period
+    al = sum(losses[1:period + 1]) / period
+    for i in range(period + 1, len(gains)):
+        ag = (ag * (period - 1) + gains[i]) / period
+        al = (al * (period - 1) + losses[i]) / period
+    if al == 0:
+        return 100.0
+    return 100 - 100 / (1 + ag / al)
+
+
+def _factor_value(name, ks):
+    """单个因子原始值；数据不足一律返回 None（绝不编造）。"""
+    if name in ("momentum_20", "momentum_60"):
+        return _f_ret_over(ks, 20 if name == "momentum_20" else 60)
+    if name == "turnover_20":
+        vols = [num(k.get("volume")) for k in ks]
+        vols = [v for v in vols if v > 0]
+        if len(vols) < 20:
+            return None
+        short_v = _f_mean(vols[-20:])
+        long_v = _f_mean(vols[-60:])
+        if not long_v or long_v <= 0 or short_v is None:
+            return None
+        return short_v / long_v
+    if name == "volatility_20":
+        r = _f_returns(ks)[-20:]
+        if len(r) < 12:
+            return None
+        sd = _f_stdev(r)
+        return None if sd is None else sd * math.sqrt(FACTOR_TRADING_DAYS)
+    if name == "downside_risk_20":
+        r = _f_returns(ks)[-20:]
+        if len(r) < 12:
+            return None
+        sq = sum(v * v for v in r if v < 0)
+        return 0.0 if sq == 0 else math.sqrt(sq / len(r)) * math.sqrt(FACTOR_TRADING_DAYS)
+    if name == "sharpe_60":
+        r = _f_returns(ks)[-60:]
+        if len(r) < 36:
+            return None
+        m, sd = _f_mean(r), _f_stdev(r)
+        if m is None or not sd or sd < 1e-12:
+            return None
+        return m / sd * math.sqrt(FACTOR_TRADING_DAYS)
+    if name == "rsi_14":
+        # 与 js/indicators.js 的 TA.rsi 保持一致：该函数内部已四舍五入到 4 位小数
+        v = _f_rsi(ks, 14)
+        return None if v is None else round(v, 4)
+    if name == "short_reversal_5":
+        r = _f_ret_over(ks, 5)
+        return None if r is None else -r
+    if name == "money_flow_20":
+        seg = ks[-20:]
+        if len(seg) < 12:
+            return None
+        net = gross = 0.0
+        for k in seg:
+            c, o, v = num(k.get("close")), num(k.get("open")), num(k.get("volume"))
+            if v <= 0:
+                continue
+            net += (1 if c > o else (-1 if c < o else 0)) * v
+            gross += v
+        return None if gross <= 0 else net / gross
+    return None
+
+
+def compute_raw_factors(ks, names):
+    """{factorName: value|null}，数值统一保留 6 位小数。"""
+    out = {}
+    for name in names:
+        meta = FACTOR_META.get(name)
+        if not meta or len(ks) < meta["minBars"]:
+            out[name] = None
+            continue
+        try:
+            v = _factor_value(name, ks)
+        except (TypeError, ValueError, ZeroDivisionError):
+            v = None
+        out[name] = None if v is None or not math.isfinite(v) else round(float(v), 6)
+    return out
+
+
+def _factor_fetch_one(secid, names):
+    """取单标的 K 线并算因子；返回 (values, error)。"""
+    try:
+        kl = get_kline(secid, limit=FACTOR_KLINES_LIMIT)
+    except (ValueError, urllib.error.URLError, TimeoutError, OSError, KeyError) as e:
+        return None, "行情取数失败：" + str(e)[:100]
+    ks = _f_clean(kl)
+    if not ks:
+        return None, "K线为空"
+    return compute_raw_factors(ks, names), None
+
+
+def api_factors(codes, names):
+    """GET/POST /api/factors 共用实现：返回原始因子面板。"""
+    req_names = [str(n).strip() for n in (names or []) if str(n).strip() in FACTOR_META]
+    if not req_names:
+        req_names = list(FACTOR_META.keys())
+
+    uniq, seen = [], set()
+    for c in codes or []:
+        c = str(c or "").strip()
+        if not c or c in seen or not A_STOCK_RE.fullmatch(c):
+            continue
+        seen.add(c)
+        uniq.append(c)
+    if not uniq:
+        raise ValueError("codes 为空或不含合法 A 股代码")
+
+    batch = uniq[:FACTOR_MAX_CODES]
+    cache_key = ("factors", ",".join(batch), ",".join(req_names))
+    now = time.time()
+    hit = CACHE.get(cache_key)
+    if hit and now - hit[0] < FACTOR_CACHE_TTL:
+        out = dict(hit[1])
+        out["cached"] = True
+        out["ageSec"] = int(now - hit[0])
+        return out
+
+    codes_map = load_stock_codes()
+    items, errors, pairs = {}, {}, []
+    for c in batch:
+        secid = codes_map.get(c) or code_to_secid(c)
+        if secid:
+            pairs.append((c, secid))
+        else:
+            errors[c] = "无法解析行情代码"
+
+    if pairs:
+        with ThreadPoolExecutor(max_workers=FACTOR_FETCH_WORKERS) as ex:
+            futures = {ex.submit(_factor_fetch_one, secid, req_names): c for c, secid in pairs}
+            for fut, c in futures.items():
+                try:
+                    vals, err = fut.result()
+                except Exception as e:  # noqa: BLE001 单标的失败不能拖垮整批
+                    vals, err = None, str(e)[:100]
+                if vals is None:
+                    errors[c] = err or "取数失败"
+                else:
+                    items[c] = vals
+
+    out = {
+        "factors": req_names,
+        "defs": {n: FACTOR_META[n] for n in req_names},
+        "klinesLimit": FACTOR_KLINES_LIMIT,
+        "requested": len(uniq),
+        "count": len(items),
+        "maxCodes": FACTOR_MAX_CODES,
+        "truncated": len(uniq) > FACTOR_MAX_CODES,
+        "items": items,
+        "errors": errors,
+        "normalize": "client",
+        "note": "服务端返回原始因子值；去极值/Z-score/分位排名/市值中性化由 js/factors.js 统一完成",
+        "cached": False,
+        "ageSec": 0,
+        "updatedAt": cst_now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    CACHE[cache_key] = (now, out)
+    return out
+
+
 class Handler(BaseHTTPRequestHandler):
     def _cors(self, no_store=True):
         self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         if no_store:
             self.send_header("Cache-Control", "no-store")
@@ -1008,6 +1481,30 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _post_factors(self):
+        """POST /api/factors {codes:[], factors:[]}：大批量标的时避免 URL 过长。"""
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            if length <= 0 or length > 1024 * 1024:
+                return self._send(400, {"error": "invalid body size"})
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                return self._send(400, {"error": "invalid payload"})
+            codes = body.get("codes")
+            names = body.get("factors")
+            if codes is None or names is None:
+                return self._send(400, {"error": "codes 与 factors 均为必填"})
+            if not isinstance(codes, list) or not isinstance(names, list):
+                return self._send(400, {"error": "codes / factors 必须是数组"})
+            return self._send(200, api_factors(codes, names))
+        except ValueError as e:
+            return self._send(400, {"error": str(e)})
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            return self._send(502, {"error": "行情接口不可达：" + str(e)[:120]})
+        except Exception as e:  # noqa: BLE001
+            log("因子接口异常: %s" % e)
+            return self._send(500, {"error": str(e)[:200]})
+
     def do_POST(self):
         """接收前端存档：POST /api/save {run, meta} → 原子写入 data/save.json。"""
         parsed = urlparse(self.path)
@@ -1015,6 +1512,8 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/api/"):
             path = path[4:]
         if path != "/save":
+            if path == "/factors":
+                return self._post_factors()
             return self._send(404, {"error": "not found"})
         try:
             length = int(self.headers.get("Content-Length") or 0)
@@ -1056,7 +1555,7 @@ class Handler(BaseHTTPRequestHandler):
                 path = path[4:]
             if path == "/" or path == "":
                 return self._send_static("index.html")
-            if path in ("/health", "/market", "/news", "/calendar", "/history", "/save", "/search", "/quotes", "/indicators", "/sectors", "/universe", "/constituents"):
+            if path in ("/health", "/market", "/news", "/calendar", "/history", "/save", "/search", "/quotes", "/indicators", "/sectors", "/universe", "/constituents", "/factors"):
                 return self._handle_api(path, qs)
             # 其余路径按静态文件处理（css/js/assets）
             return self._send_static(path.lstrip("/"))
@@ -1184,6 +1683,7 @@ class Handler(BaseHTTPRequestHandler):
                 out.append({"code": code, "name": c.get("name") or code,
                             "market": "SH" if code.startswith("6") else "SZ",
                             "board": board, "sector": "", "tag": "沪深300", "hs300": True})
+            attach_sectors(out)   # 补真实板块，供军师板块集中度风控使用
             return self._send(200, {"items": out, "count": len(out)})
         if path == "/constituents":
             # 多指数成分股名单（侦察兵扫描范围选择）：?index=hs300|zz500|kc100|kc50|sh50
@@ -1201,6 +1701,7 @@ class Handler(BaseHTTPRequestHandler):
                 out.append({"code": code, "name": c.get("name") or code,
                             "market": "SH" if code.startswith("6") else "SZ",
                             "board": board, "sector": "", "tag": spec["name"]})
+            attach_sectors(out)   # 补真实板块
             return self._send(200, {"index": index_key, "name": spec["name"],
                                     "items": out, "count": len(out)})
         if path == "/indicators":
@@ -1216,6 +1717,11 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as e:
                 log("指标计算失败 %s: %s" % (raw_code, e))
                 return self._send(500, {"error": "指标计算失败：" + str(e)[:120]})
+        if path == "/factors":
+            # 横截面原始因子：?codes=600519,000858&factors=momentum_20,volatility_20
+            codes = [c.strip() for c in (qs.get("codes") or [""])[0].split(",") if c.strip()]
+            names = [n.strip() for n in (qs.get("factors") or [""])[0].split(",") if n.strip()]
+            return self._send(200, api_factors(codes, names))
         return self._send(404, {"error": "未知接口: " + path})
 
     def _send_static(self, rel_path):
@@ -1264,6 +1770,7 @@ if __name__ == "__main__":
     log("打倒A股大魔王 · 本地行情代理已启动: http://127.0.0.1:%d" % PORT)
     log("股票池 %d 只，指数 2 个；主源腾讯证券（缓存 %d 秒），浏览器打开 index.html 即可连接。"
         % (len(load_stock_codes()), QUOTE_TTL))
+    warm_industry_map_in_background()   # 后台预热行业/板块映射（失败不影响任何功能）
     try:
         ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
     except KeyboardInterrupt:

@@ -34,6 +34,13 @@
   let imeComposing = false;     // 中文输入法组字期间禁止重绘，否则 IME 会被掐断
   let pendingRenderState = null; // 组字期间暂存待渲染状态，结束后补渲染
   let lastMarketSig = null;      // 上次行情签名：仅在价格真正变化时触发反应动画
+  // ===== 军师自动驾驶 =====
+  let apLoading = null;          // { memberId, done, total } 正在拉因子面板
+  let apSeq = 0;                 // 防竞态序号
+  let apError = '';              // 最近一次失败原因
+  let apPreview = null;          // { memberId, report } 预览结果
+  let apReportOpen = false;      // 说明书是否展开
+  let apTuneOpen = null;         // 正在展开参数面板的 memberId
 
   // ===== 行情反应系统：涨跌分档动画 + 台词气泡 =====
   const QUIPS = {
@@ -1390,7 +1397,61 @@
          <div class="appraise-val">${it[1]}</div><div class="muted appraise-note">${it[2]}</div></div>`).join('')}
       </div>
       <div class="appraise-verdict">综合评级 <b style="color:${gradeColor}">${rep.grade}</b> · ${esc(rep.advice)}</div>
+      ${appraiseFactorHTML(code)}
     </div>`;
+  }
+
+  // 鉴宝联动：该股在「当前选中队员的军师」模板下的因子得分与排名
+  function appraiseFactorHTML(code) {
+    const state = ctx && ctx.getState ? ctx.getState() : null;
+    if (!state || !root.AutoPilot || !root.Factors) return '';
+    const m = state.members.find(x => x.id === selectedMemberId);
+    if (!m) return '';
+    const ap = m.autoPilot || {};
+    const tpl = root.AutoPilot.TEMPLATE_BY_ID[ap.templateId];
+    if (!tpl) return '';
+    const rep = (ap.lastReport && ap.lastReport.factorSnapshot) || {};
+    const row = rep[code];
+    const factors = (root.AutoPilot.resolveFactors ? null : null);
+    if (!row) {
+      return `<div class="appraise-factor">
+        <div class="appraise-label">🤖 军师视角 · ${esc(tpl.name)}</div>
+        <div class="muted appraise-note">该股未进入最近一次调仓的候选前 20 名（军师模板：${esc(tpl.name)}）。</div>
+      </div>`;
+    }
+    const names = (ap.lastReport && ap.lastReport.factorUsed) || Object.keys(row.raw || {});
+    const chips = names.map(n => {
+      const def = root.Factors.FACTOR_DEFS[n];
+      const raw = row.raw ? row.raw[n] : null;
+      const z = row.z ? row.z[n] : null;
+      if (raw == null) return '';
+      const label = def ? def.label : n;
+      const zTxt = z == null ? '' : (z >= 0 ? '+' : '') + Number(z).toFixed(2);
+      const cls = z == null ? '' : (z >= 0 ? 'pnl-up' : 'pnl-down');
+      return `<div class="appraise-item"><div class="appraise-label">${esc(label)}</div>
+        <div class="appraise-val">${fmtFactorRaw(n, raw)}</div>
+        <div class="muted appraise-note">截面 Z ${zTxt ? `<b class="${cls}">${zTxt}</b>` : '—'}</div></div>`;
+    }).filter(Boolean).join('');
+    return `<div class="appraise-factor">
+      <div class="appraise-label">🤖 军师视角 · ${esc(tpl.name)}（${esc(tpl.style)}）
+        · 综合得分排名 <b>#${row.rank}</b> · 得分 ${Number(row.score).toFixed(3)}</div>
+      <div class="appraise-grid" style="margin-top:5px">${chips || '<div class="muted appraise-note">该股在当前模板所用因子上无有效数据。</div>'}</div>
+      <div class="muted appraise-note">Z 分数为该因子在当次调仓股票池内的标准化得分，越大越受军师青睐。</div>
+    </div>`;
+  }
+
+  // 因子原始值按量级挑选合适的小数位与单位
+  function fmtFactorRaw(name, v) {
+    const n = Number(v);
+    if (!isFinite(n)) return '—';
+    if (name === 'rsi_14') return n.toFixed(1);
+    if (name === 'turnover_20') return n.toFixed(2) + '×';
+    if (name === 'money_flow_20') return (n * 100).toFixed(1) + '%';
+    if (name === 'sharpe_60') return n.toFixed(2);
+    if (/pe_ttm|pb/.test(name)) return n.toFixed(2);
+    if (/yield|roe_ttm|debt_to_equity|ocf_to_revenue/.test(name)) return (n * 100).toFixed(2) + '%';
+    // 动量/波动/反转 → 百分比
+    return (n * 100).toFixed(2) + '%';
   }
   async function loadAppraise(code) {
     if (!code) return;
@@ -1689,6 +1750,560 @@
     </div>`;
   }
 
+  // ===== 军师自动驾驶面板 =====
+  // 面板数据：成员配置来自引擎（E.autoPilotStatus），因子面板按需拉取（M.fetchAutoPilotPanel）
+  function apStatusClass(s) {
+    if (s === 'armed') return 'armed';
+    if (s === 'paused') return 'paused';
+    if (s === 'stopped') return 'stopped';
+    return 'idle';
+  }
+  function apStatusText(s) {
+    return { armed: '托管中', paused: '已暂停', stopped: '已停止', idle: '未开启' }[s] || '未开启';
+  }
+
+  // 调仓说明书表格（预览与已执行共用）
+  function apOrdersHTML(report) {
+    if (!report || !report.orders || !report.orders.length) {
+      return '<div class="ap-desc">本次调仓无需交易（已与目标组合一致）。</div>';
+    }
+    const rows = report.orders.map(o => {
+      const stock = E.stockByCode(o.code);
+      const name = stock ? stock.name : ((report.factorSnapshot[o.code] || {}).name || o.code);
+      const flag = o.ok === true ? '✅' : (o.ok === false ? '❌' : '待执行');
+      return `<tr>
+        <td class="${o.side}">${o.side === 'buy' ? '买入' : '卖出'}</td>
+        <td>${esc(name)}<br><span class="code">${esc(o.code)}</span></td>
+        <td>${o.qty} 股<br><span class="code">${o.lots} 手 @ ${Number(o.price).toFixed(2)}</span></td>
+        <td>${money(o.value)}</td>
+        <td>${esc(o.reason)}</td>
+        <td>${flag}</td>
+      </tr>`;
+    }).join('');
+    return `<div class="table-wrap" style="max-height:230px"><table class="ap-orders">
+      <thead><tr><th>方向</th><th>标的</th><th>数量</th><th>金额</th><th>理由</th><th>回执</th></tr></thead>
+      <tbody>${rows}</tbody></table></div>`;
+  }
+
+  function apDiagHTML(report) {
+    const diags = (report && report.diagnostics) || [];
+    if (!diags.length) return '';
+    const lines = diags.slice(0, 8).map(d => {
+      const stock = E.stockByCode(d.code);
+      const who = stock ? stock.name : (d.code || '账户');
+      return `<div>· ${esc(who)}：${esc(d.reason)}</div>`;
+    }).join('');
+    const more = diags.length > 8 ? `<div>· 另有 ${diags.length - 8} 条提示</div>` : '';
+    return `<div class="ap-diag">${lines}${more}</div>`;
+  }
+
+  function renderAutoPilot(state, m, canTrade) {
+    if (!E.setAutoPilot || !root.AutoPilot) return '';
+    const st = E.autoPilotStatus(state, m.id);
+    if (!st.ok) return '';
+    const APM = root.AutoPilot;
+    const busy = apLoading && apLoading.memberId === m.id;
+    const report = apPreview && apPreview.memberId === m.id
+      ? apPreview.report
+      : (st.lastReport || null);
+    const isPreview = !!(apPreview && apPreview.memberId === m.id);
+    const tpl = APM.TEMPLATE_BY_ID[st.templateId] || null;
+    const tune = apTuneOpen && apTuneOpen === m.id;
+    const att = E.autoPilotAttribution ? E.autoPilotAttribution(state, m.id) : null;
+    const risk = (root.AutoPilot && root.AutoPilot.normalizeRisk)
+      ? root.AutoPilot.normalizeRisk((m.autoPilot || {}).risk) : null;
+
+    const tplBtns = APM.AUTOPILOT_TEMPLATES.map(t => `
+      <button class="ap-tpl ${st.templateId === t.id ? 'active' : ''}"
+        data-act="ap-template" data-template="${t.id}">
+        ${esc(t.name)}
+        <small>${esc(t.style)} · ${APM.REBALANCE_LABEL[t.rebalanceFreq]}调仓 · Top${t.topN}</small>
+      </button>`).join('');
+
+    const statusBadge = `<span class="ap-status ${apStatusClass(st.status)}">${apStatusText(st.status)}</span>`;
+
+    const progress = busy
+      ? `<div class="ap-progress">🔍 正在计算因子（${apLoading.done}/${apLoading.total}）…</div>` : '';
+    const err = apError ? `<div class="ap-error">⚠️ ${esc(apError)}</div>` : '';
+
+    const meta = st.enabled ? `<div class="ap-meta">
+        <span>调仓次数 <b>${st.rebalanceCount}</b></span>
+        <span>自动成交 <b>${st.totalTrades}</b> 笔</span>
+        <span>近次换手 <b>${report ? (report.turnover * 100).toFixed(1) + '%' : '—'}</b></span>
+        ${st.lastRebalanceDate ? `<span>上次调仓 <b>${esc(st.lastRebalanceDate)}</b></span>` : ''}
+      </div>` : '';
+
+    // 自动驾驶贡献归因
+    const attHTML = att && (att.autoTradeCount > 0 || att.enabled) ? `
+      <div class="ap-att">
+        <div class="ap-att-item"><small>已实现盈亏</small><b class="${att.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${att.realized >= 0 ? '+' : ''}${money(att.realized)}</b></div>
+        <div class="ap-att-item"><small>浮动盈亏</small><b class="${att.unrealized >= 0 ? 'pnl-up' : 'pnl-down'}">${att.unrealized >= 0 ? '+' : ''}${money(att.unrealized)}</b></div>
+        <div class="ap-att-item"><small>累计费用</small><b>${money(att.fees)}</b></div>
+        <div class="ap-att-item"><small>卖出胜率</small><b>${att.winRate == null ? '—' : att.winRate.toFixed(0) + '%'}</b></div>
+        <div class="ap-att-item"><small>自动成交占比</small><b>${att.autoShare.toFixed(0)}%</b></div>
+      </div>` : '';
+
+    // 参数微调 + 风控面板
+    const limits = APM.OVERRIDE_RANGE;
+    const baseTpl = tpl || APM.TEMPLATE_BY_ID.momentum;
+    const cur = Object.assign({}, baseTpl, (m.autoPilot || {}).customParams || {});
+    const tuneRow = (key, label, step, fmt) => {
+      const def = Number(baseTpl[key]);
+      const lo = def - Math.abs(def) * limits;
+      const hi = def + Math.abs(def) * limits;
+      const v = Number(cur[key]);
+      return `<div class="ap-tune-row">
+        <span>${label}</span>
+        <input type="range" data-act="ap-tune" data-field="${key}"
+          min="${r4v(lo)}" max="${r4v(hi)}" step="${step}" value="${r4v(v)}">
+        <b>${fmt ? fmt(v) : r4v(v)}</b>
+        <span class="code">范围 ${fmt ? fmt(lo) : r4v(lo)} ~ ${fmt ? fmt(hi) : r4v(hi)}</span>
+      </div>`;
+    };
+    const tuneHTML = tune ? `<div class="ap-tune">
+        <div class="ap-tune-title">⚙️ 参数微调（核心逻辑锁定，仅允许默认值 ±${Math.round(limits * 100)}%）</div>
+        ${tuneRow('topN', '持仓只数', 1, v => String(Math.round(v)))}
+        ${tuneRow('maxPosition', '单只上限', 0.01, v => (v * 100).toFixed(0) + '%')}
+        ${tuneRow('maxTurnover', '单次换手', 0.01, v => (v * 100).toFixed(0) + '%')}
+        <div class="ap-tune-title" style="margin-top:8px">🛡️ 高级风控</div>
+        <div class="ap-tune-row">
+          <span>板块集中度上限</span>
+          <input type="range" data-act="ap-risk" data-field="maxSectorWeight"
+            min="0.1" max="1" step="0.05" value="${risk ? risk.maxSectorWeight : 0.4}">
+          <b>${risk ? Math.round(risk.maxSectorWeight * 100) : 40}%</b>
+          <span class="code">避免押注单一板块</span>
+        </div>
+        <div class="ap-tune-row">
+          <span>流动性门槛</span>
+          <input type="range" data-act="ap-risk" data-field="minAvgAmount"
+            min="0" max="200000000" step="5000000" value="${risk ? risk.minAvgAmount : 0}">
+          <b>${risk && risk.minAvgAmount > 0 ? (risk.minAvgAmount / 1e4).toFixed(0) + '万' : '不启用'}</b>
+          <span class="code">日均成交额下限</span>
+        </div>
+        <div class="ap-desc">板块上限与流动性门槛会作用到选股与下单两侧，调仓说明书里会列出被剔除的标的与原因。</div>
+      </div>` : '';
+
+    const reportBlock = report ? `
+      <div class="subhead" style="margin-top:9px">
+        <span>${isPreview ? '🧾 调仓预览（尚未下单）' : '🧾 最近一次调仓说明书'}</span>
+        <span class="muted">${esc(report.date || '')} · ${esc(report.templateName || '')}</span>
+      </div>
+      <div class="ap-meta">
+        <span>股票池 <b>${report.universeSize}</b> 只</span>
+        <span>入选 <b>${(report.selected || []).length}</b> 只</span>
+        <span>换手 <b>${(report.turnover * 100).toFixed(1)}%</b></span>
+        <span>预估费用 <b>${money(report.expectedCost)}</b></span>
+        ${report.weightNote ? `<span>权重 <b>${esc(report.weightNote)}</b></span>` : ''}
+        ${report.degraded ? '<span>⚠️ 已降级为技术因子替代组</span>' : ''}
+        ${report.risk && report.risk.maxSectorWeight < 1
+          ? `<span>板块上限 <b>${Math.round(report.risk.maxSectorWeight * 100)}%</b>`
+            + (report.sectorCoverage != null && report.sectorCoverage < 0.6
+              ? `（板块数据覆盖 ${Math.round(report.sectorCoverage * 100)}%，未知板块不参与封顶）`
+              : '') + '</span>' : ''}
+        ${report.fundamentalCoverage != null
+          ? `<span>基本面覆盖 <b>${Math.round(report.fundamentalCoverage * 100)}%</b>`
+            + (report.fundamentalCoverage < 0.6
+              ? '（PE/PB 缺失的标的不参与价值类打分）' : '') + '</span>' : ''}
+      </div>
+      ${report.degradeReason ? `<div class="ap-diag">· ${esc(report.degradeReason)}</div>` : ''}
+      ${(report.selected || []).length ? `<div class="ap-desc">入选标的：${report.selected.map(c => {
+        const s = E.stockByCode(c);
+        return esc(s ? s.name : c);
+      }).join('、')}</div>` : ''}
+      ${apOrdersHTML(report)}
+      ${apDiagHTML(report)}` : '';
+
+    return `<div class="subhead"><span>🤖 军师自动驾驶</span><span class="muted">免费基础功能 · 因子选股自动轮动</span></div>
+      <div class="ap-card ${st.enabled ? '' : 'off'}">
+        <div class="ap-row">
+          <label class="ap-switch">
+            <input type="checkbox" data-act="ap-toggle" ${st.enabled ? 'checked' : ''} ${m.status === 'active' ? '' : 'disabled'}>
+            开启智能托管
+          </label>
+          ${statusBadge}
+        </div>
+        <div class="ap-templates">${tplBtns}</div>
+        <div class="ap-desc">${esc(st.templateDesc || '先选一位军师，再开启智能托管；每个交易日收盘结算前会自动按目标权重调仓。')}</div>
+        ${meta}
+        ${attHTML}
+        <div class="ap-actions">
+          <button class="btn btn-small" data-act="ap-preview" ${st.enabled && canTrade && !busy ? '' : 'disabled'}>🔎 预览调仓</button>
+          <button class="btn btn-primary btn-small" data-act="ap-run" ${st.enabled && canTrade && !busy ? '' : 'disabled'}>🤖 立即调仓</button>
+          <button class="btn btn-small" data-act="ap-run-all" ${canTrade && !busy ? '' : 'disabled'}>👥 全队托管调仓</button>
+          <button class="btn btn-small" data-act="ap-tune-toggle" ${st.enabled ? '' : 'disabled'}>${tune ? '收起参数' : '⚙️ 参数与风控'}</button>
+          <button class="btn btn-small" data-act="ap-backtest" ${busy ? 'disabled' : ''}>📊 回测</button>
+          <button class="btn btn-small" data-act="ap-log" ${(m.autoPilot.history || []).length ? '' : 'disabled'}>📜 调仓日志</button>
+          <button class="btn btn-small" data-act="ap-report-toggle" ${report ? '' : 'disabled'}>${apReportOpen ? '收起说明书' : '🧾 说明书'}</button>
+          <button class="btn btn-small" data-act="ap-review" ${st.enabled || att ? '' : 'disabled'}>📄 复盘报告</button>
+        </div>
+        ${tuneHTML}
+        ${progress}${err}
+        ${reportBlock}
+      </div>`;
+  }
+
+  // 数字保留 4 位小数的轻量格式化（模板里用）
+  function r4v(v) {
+    const n = Number(v);
+    return isFinite(n) ? Math.round(n * 1e4) / 1e4 : 0;
+  }
+
+  // ===== 军师回测 =====
+  // 回测需要较长历史：按候选池逐只拉 250 根日 K（服务端与前端都有缓存），
+  // 再在浏览器里用 js/autoPilot.js 的 autoPilotBacktest 跑，避免服务端重写一套策略。
+  let apBtState = {
+    open: false,
+    memberId: null,
+    templates: [],        // 选中的模板 id 列表（多选对比）
+    bars: 250,            // 回测区间（交易日）
+    universe: 30,         // 候选池大小
+    loading: false,
+    progress: { done: 0, total: 0, stage: '' },
+    results: [],          // [{templateId, ok, stats, curve, ...}]
+    error: '',
+    panel: null,          // 复用已拉取的 K 线面板
+    expanded: null        // 展开查看曲线的模板 id
+  };
+
+  function apBtReset() {
+    apBtState.results = [];
+    apBtState.error = '';
+  }
+
+  function apBtToggleTemplate(id) {
+    const i = apBtState.templates.indexOf(id);
+    if (i >= 0) apBtState.templates.splice(i, 1);
+    else if (apBtState.templates.length < 3) apBtState.templates.push(id);
+    apBtReset();
+  }
+
+  // 净值曲线 SVG（首尾标注、回撤阴影）
+  function apCurveSVG(curve, opts) {
+    const o = opts || {};
+    const w = o.width || 420, h = o.height || 120, pad = 6;
+    if (!curve || curve.length < 2) return '';
+    const navs = curve.map(c => c.nav);
+    let lo = Math.min.apply(null, navs), hi = Math.max.apply(null, navs);
+    if (!(hi > lo)) { hi = lo + 0.01; lo = lo - 0.01; }
+    const span = hi - lo;
+    const x = i => pad + (w - pad * 2) * (i / (navs.length - 1));
+    const y = v => h - pad - (h - pad * 2) * ((v - lo) / span);
+    let d = '';
+    for (let i = 0; i < navs.length; i++) d += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(navs[i]).toFixed(1);
+    const last = navs[navs.length - 1];
+    const up = last >= 1;
+    const color = up ? '#d94a3d' : '#2fa86a';
+    const baseY = y(1).toFixed(1);
+    return `<svg class="ap-curve" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
+      <line x1="${pad}" y1="${baseY}" x2="${w - pad}" y2="${baseY}"
+        stroke="#8a6b4a" stroke-width="1" stroke-dasharray="3 3" opacity=".6"></line>
+      <path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"></path>
+    </svg>`;
+  }
+
+  function apBtResultsHTML() {
+    if (apBtState.error) return `<div class="ap-error">⚠️ ${esc(apBtState.error)}</div>`;
+    if (apBtState.loading) {
+      const p = apBtState.progress;
+      return `<div class="ap-progress">${esc(p.stage || '准备中')}（${p.done}/${p.total}）…</div>`;
+    }
+    if (!apBtState.results.length) {
+      return '<div class="ap-desc">选择 1~3 个军师与回测区间后点「运行回测」。回测严格按「收盘确认 → 次日开盘成交」执行，含 T+1、佣金与印花税。</div>';
+    }
+    // 对比表
+    const cols = apBtState.results;
+    const row = (label, fn) => `<tr><th>${label}</th>${cols.map(r =>
+      `<td>${r.ok ? fn(r) : '<span class="muted">失败</span>'}</td>`).join('')}</tr>`;
+    const table = `<div class="table-wrap"><table class="ap-orders">
+      <thead><tr><th>指标</th>${cols.map(r => {
+        const t = root.AutoPilot.TEMPLATE_BY_ID[r.templateId];
+        return `<th>${esc(t ? t.name : r.templateId)}</th>`;
+      }).join('')}</tr></thead>
+      <tbody>
+        ${row('区间', r => `${esc(r.startDate)} ~ ${esc(r.endDate)}`)}
+        ${row('交易日', r => r.days + ' 天')}
+        ${row('总收益', r => `<b class="${r.stats.totalReturn >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.totalReturn >= 0 ? '+' : ''}${r.stats.totalReturn.toFixed(2)}%</b>`)}
+        ${row('年化', r => r.stats.annualized == null ? '—' : `${r.stats.annualized >= 0 ? '+' : ''}${r.stats.annualized.toFixed(2)}%`)}
+        ${row('最大回撤', r => `<span class="pnl-down">${r.stats.maxDrawdown.toFixed(2)}%</span>`)}
+        ${row('夏普', r => r.stats.sharpe == null ? '—' : r.stats.sharpe.toFixed(2))}
+        ${row('平均仓位', r => r.stats.avgExposure.toFixed(1) + '%')}
+        ${row('调仓次数', r => String(r.stats.rebalances))}
+        ${row('平均换手', r => r.stats.avgTurnover.toFixed(1) + '%')}
+        ${row('成交笔数', r => `${r.stats.trades}（买 ${r.stats.buyCount} / 卖 ${r.stats.sellCount}）`)}
+        ${row('卖出胜率', r => r.stats.winRate == null ? '—' : r.stats.winRate.toFixed(0) + '%')}
+        ${row('累计费用', r => `${money(r.stats.fees)}（占本金 ${r.stats.costRatio.toFixed(2)}%）`)}
+        ${row('已实现盈亏', r => `<span class="${r.stats.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.realized >= 0 ? '+' : ''}${money(r.stats.realized)}</span>`)}
+      </tbody></table></div>`;
+    const charts = cols.filter(r => r.ok).map(r => {
+      const t = root.AutoPilot.TEMPLATE_BY_ID[r.templateId];
+      return `<div class="ap-bt-chart">
+        <div class="ap-meta"><b>${esc(t ? t.name : r.templateId)}</b>
+          <span>净值 ${r.stats.finalNav.toFixed(4)}</span>
+          <span>${esc(r.startDate)} ~ ${esc(r.endDate)}</span></div>
+        ${apCurveSVG(r.curve, { width: 460, height: 130 })}
+      </div>`;
+    }).join('');
+    return table + `<div class="ap-bt-charts">${charts}</div>
+      <div class="ap-diag">说明：回测为历史模拟，不含滑点与成交量约束；样本内表现不代表未来收益。降级标记表示该模板的首选因子（基本面）无数据，已用技术因子替代。</div>`;
+  }
+
+  function renderApBacktest() {
+    const box = document.getElementById('ap-backtest-body');
+    const foot = document.getElementById('ap-backtest-foot');
+    if (!box) return;
+    const APM = root.AutoPilot;
+    const tplBtns = APM.AUTOPILOT_TEMPLATES.map(t => {
+      const on = apBtState.templates.indexOf(t.id) >= 0;
+      return `<button class="ap-tpl ${on ? 'active' : ''}" data-act="ap-bt-pick" data-template="${t.id}">
+        ${esc(t.name)}<small>${esc(t.style)} · ${APM.REBALANCE_LABEL[t.rebalanceFreq]}</small></button>`;
+    }).join('');
+    const barsOpts = [120, 250, 400].map(n =>
+      `<option value="${n}" ${apBtState.bars === n ? 'selected' : ''}>${n} 个交易日</option>`).join('');
+    const uniOpts = [15, 30, 45, 60].map(n =>
+      `<option value="${n}" ${apBtState.universe === n ? 'selected' : ''}>${n} 只</option>`).join('');
+    box.innerHTML = `
+      <div class="ap-desc">回测按真实交易日推进：第 t 日收盘后做决策，第 t+1 日开盘成交；当日买入次日才可卖（T+1）。
+      佣金万 2.5（最低 5 元）、卖出印花税 0.05% 全部计入。</div>
+      <div class="ap-row" style="margin-top:8px;gap:10px">
+        <span style="font-size:12px;font-weight:900">回测区间</span>
+        <select id="ap-bt-bars">${barsOpts}</select>
+        <span style="font-size:12px;font-weight:900">候选池</span>
+        <select id="ap-bt-universe">${uniOpts}</select>
+        <span class="muted" style="font-size:11px">最多同时对比 3 个军师</span>
+      </div>
+      <div class="ap-templates" style="margin-top:8px">${tplBtns}</div>
+      ${apBtResultsHTML()}`;
+    if (foot) {
+      foot.innerHTML = `<button class="btn btn-small" data-act="ap-bt-close">关闭</button>
+        <button class="btn btn-primary btn-small" data-act="ap-bt-run" ${apBtState.loading || !apBtState.templates.length ? 'disabled' : ''}>
+          ${apBtState.loading ? '回测中…' : '▶️ 运行回测'}</button>`;
+    }
+    const barsSel = document.getElementById('ap-bt-bars');
+    if (barsSel && !barsSel._bound) {
+      barsSel._bound = true;
+      barsSel.addEventListener('change', e => { apBtState.bars = Number(e.target.value); apBtReset(); renderApBacktest(); });
+    }
+    const uniSel = document.getElementById('ap-bt-universe');
+    if (uniSel && !uniSel._bound) {
+      uniSel._bound = true;
+      uniSel.addEventListener('change', e => {
+        apBtState.universe = Number(e.target.value);
+        apBtState.panel = null;   // 换池子要重拉
+        apBtReset(); renderApBacktest();
+      });
+    }
+  }
+
+  // 拉候选池历史 K 线（实时走 /api/history，离线用确定性合成数据）
+  async function apBtLoadPanel(state, codes, bars) {
+    if (apBtState.panel && apBtState.panel._key === codes.join(',') + '|' + bars) {
+      return apBtState.panel;
+    }
+    const panel = { _key: codes.join(',') + '|' + bars };
+    const demo = M.getMode() === 'demo';
+    let done = 0;
+    for (const code of codes) {
+      let ks = [];
+      try {
+        ks = demo ? M.demoKlines(code, bars) : await M.fetchKlines(code, bars);
+      } catch (e) { ks = []; }
+      if (ks && ks.length >= 30) panel[code] = ks;
+      done++;
+      apBtState.progress = { done, total: codes.length, stage: '拉取历史 K 线' };
+      if (done % 5 === 0) renderApBacktest();
+    }
+    delete panel._key;
+    apBtState.panel = panel;
+    apBtState.panel._key = codes.join(',') + '|' + bars;
+    return panel;
+  }
+
+  async function apBtRun(state) {
+    if (apBtState.loading || !apBtState.templates.length) return;
+    apBtReset();
+    apBtState.loading = true;
+    apBtState.progress = { done: 0, total: 0, stage: '准备候选池' };
+    renderApBacktest();
+    try {
+      const codes = E.autoPilotUniverse(state, apBtState.universe);
+      if (!codes.length) throw new Error('没有可用行情的候选标的，请先刷新行情。');
+      const panel = await apBtLoadPanel(state, codes, apBtState.bars);
+      const usable = Object.keys(panel).filter(k => k !== '_key');
+      if (usable.length < 3) throw new Error('可用历史数据不足（有效 ' + usable.length + ' 只）');
+      const sectors = {}, amounts = {};
+      for (const c of usable) {
+        const meta = E.stockByCode(c);
+        if (meta && meta.sector) sectors[c] = meta.sector;
+        const q = state.snapshot && state.snapshot.stocks[c];
+        if (q && q.amount > 0) amounts[c] = q.amount;
+      }
+      const results = [];
+      for (const tid of apBtState.templates) {
+        apBtState.progress = { done: 0, total: 1, stage: '回测 ' + tid };
+        renderApBacktest();
+        const r = root.AutoPilot.autoPilotBacktest(tid, panel, {
+          lotSize: C.lotSize,
+          commissionRate: C.commissionRate,
+          stampTaxRate: C.stampTaxRate,
+          maxPositions: C.maxPositions,
+          sectors,
+          amounts,
+          minAvgAmount: 0,
+          maxSectorWeight: 0.4,
+          warmup: 130,
+          windowBars: 130
+        });
+        results.push(Object.assign({ templateId: tid }, r));
+      }
+      apBtState.results = results;
+      const okCount = results.filter(r => r.ok).length;
+      if (!okCount) apBtState.error = '回测未能产生结果：' + (results[0] && results[0].reason || '数据不足');
+      else if (M.getMode() === 'demo') toast('离线演示：回测基于合成 K 线，仅演示流程');
+    } catch (e) {
+      apBtState.error = (e && e.message) || '回测失败';
+    } finally {
+      apBtState.loading = false;
+      renderApBacktest();
+    }
+  }
+
+  function openApBacktest(state) {
+    const m = state.members.find(x => x.id === selectedMemberId);
+    apBtState.open = true;
+    apBtState.memberId = m ? m.id : null;
+    if (m && E.autoPilotStatus(state, m.id).templateId
+        && !apBtState.templates.length) {
+      apBtState.templates = [E.autoPilotStatus(state, m.id).templateId];
+    }
+    const modal = document.getElementById('ap-backtest-modal');
+    if (modal) modal.classList.remove('hidden');
+    renderApBacktest();
+  }
+
+  function closeApBacktest() {
+    apBtState.open = false;
+    const modal = document.getElementById('ap-backtest-modal');
+    if (modal) modal.classList.add('hidden');
+  }
+
+  // ===== 策略复盘报告 =====
+  // 生成 Markdown 复盘：绩效、调仓记录、因子构成、风险提示。
+  function buildReviewReport(state, m) {
+    const st = E.autoPilotStatus(state, m.id);
+    const att = E.autoPilotAttribution(state, m.id);
+    const hist = E.autoPilotHistory(state, m.id, 20);
+    const tpl = root.AutoPilot.TEMPLATE_BY_ID[st.templateId];
+    const risk = root.AutoPilot.normalizeRisk((m.autoPilot || {}).risk);
+    const L = [];
+    L.push('# 军师复盘报告 · ' + m.name);
+    L.push('');
+    L.push('- 生成时间：' + new Date().toLocaleString('zh-CN'));
+    L.push('- 交易日：' + (state.snapshot ? state.snapshot.tradeDate : '—') + '（第 ' + state.settledCount + ' 个结算日）');
+    L.push('- 军师：' + (tpl ? tpl.name + '（' + tpl.style + '）' : '未选择'));
+    L.push('- 状态：' + apStatusText(st.status) + '，调仓频率 ' + (tpl ? root.AutoPilot.REBALANCE_LABEL[tpl.rebalanceFreq] : '—'));
+    L.push('- 风控：板块集中度上限 ' + Math.round(risk.maxSectorWeight * 100) + '%，流动性门槛 '
+      + (risk.minAvgAmount > 0 ? Math.round(risk.minAvgAmount) + ' 元' : '不启用'));
+    L.push('');
+    L.push('## 一、绩效归因');
+    L.push('');
+    L.push('| 指标 | 数值 |');
+    L.push('|---|---|');
+    L.push('| 组合净值 | ' + Number(m.accountNav).toFixed(4) + ' |');
+    L.push('| 已实现盈亏 | ' + (att.realized >= 0 ? '+' : '') + att.realized.toFixed(2) + ' 元 |');
+    L.push('| 浮动盈亏 | ' + (att.unrealized >= 0 ? '+' : '') + att.unrealized.toFixed(2) + ' 元 |');
+    L.push('| 自动驾驶合计 | ' + (att.total >= 0 ? '+' : '') + att.total.toFixed(2) + ' 元 |');
+    L.push('| 累计手续费 | ' + att.fees.toFixed(2) + ' 元 |');
+    L.push('| 卖出胜率 | ' + (att.winRate == null ? '—' : att.winRate.toFixed(0) + '%') + '（' + att.wins + ' 胜 / ' + att.losses + ' 负） |');
+    L.push('| 自动成交 | ' + att.autoTradeCount + ' 笔，占全部成交 ' + att.autoShare.toFixed(0) + '% |');
+    L.push('| 调仓次数 | ' + att.rebalanceCount + ' |');
+    L.push('');
+    L.push('## 二、调仓记录');
+    L.push('');
+    if (!hist.length) {
+      L.push('尚无调仓记录。');
+    } else {
+      for (const h of hist) {
+        L.push('### ' + h.date + '（换手 ' + (Number(h.turnover) * 100).toFixed(1) + '%，成交 '
+          + h.executed + '/' + h.planned + ' 笔）');
+        L.push('');
+        if ((h.selected || []).length) {
+          L.push('入选：' + h.selected.map(c => {
+            const s = E.stockByCode(c);
+            return (s ? s.name : c) + '(' + c + ')';
+          }).join('、'));
+          L.push('');
+        }
+        if ((h.orders || []).length) {
+          L.push('| 方向 | 标的 | 数量 | 价格 | 金额 | 结果 | 已实现 | 理由 |');
+          L.push('|---|---|---|---|---|---|---|---|');
+          for (const o of h.orders) {
+            const s = E.stockByCode(o.code);
+            L.push('| ' + (o.side === 'buy' ? '买入' : '卖出') + ' | ' + (s ? s.name : o.code) + ' | '
+              + o.qty + ' | ' + Number(o.price).toFixed(2) + ' | ' + Math.round(o.value) + ' | '
+              + (o.ok === false ? '未成交' : '成交') + ' | '
+              + (o.realized == null ? '—' : o.realized.toFixed(2)) + ' | ' + (o.reason || '') + ' |');
+          }
+        } else {
+          L.push('本次无成交。');
+        }
+        L.push('');
+      }
+    }
+    L.push('## 三、风险与说明');
+    L.push('');
+    L.push('- 回测与实盘均为历史模拟，不构成投资建议。');
+    L.push('- 若模板标注「已降级」，表示首选的基本面因子（PE/PB/ROE 等）当前无数据，已用技术因子替代组。');
+    L.push('- 调仓受 A 股 T+1、涨跌停、佣金与持仓只数上限约束，可能存在「计划未全部成交」。');
+    return L.join('\n');
+  }
+
+  function downloadReviewReport(state, m) {
+    const md = buildReviewReport(state, m);
+    const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = '军师复盘-' + m.name + '-' + (state.snapshot ? state.snapshot.tradeDate : 'run') + '.md';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+    toast('复盘报告已生成：' + a.download);
+  }
+
+  // 调仓日志时间线（弹窗内容）
+  function apLogHTML(state, m) {
+    const rows = E.autoPilotHistory(state, m.id, 20);
+    if (!rows.length) return '<div class="empty-hint">还没有调仓记录。开启智能托管并在交易时段点「立即调仓」后，这里会留下完整的调仓时间线。</div>';
+    const cards = rows.map((h, i) => {
+      const orders = (h.orders || []).map(o => {
+        const s = E.stockByCode(o.code);
+        return `<tr>
+          <td class="${o.side}">${o.side === 'buy' ? '买' : '卖'}</td>
+          <td>${esc(s ? s.name : o.code)}<br><span class="code">${esc(o.code)}</span></td>
+          <td>${o.qty} 股 @ ${Number(o.price).toFixed(2)}</td>
+          <td>${money(o.value)}</td>
+          <td>${o.ok === false ? '<b class="pnl-down">未成交</b>' : '✅'}</td>
+          <td>${o.realized != null ? `<span class="${o.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${o.realized >= 0 ? '+' : ''}${money(o.realized)}</span>` : '—'}</td>
+          <td class="code">${esc(o.reason || '')}</td>
+        </tr>`;
+      }).join('');
+      const selNames = (h.selected || []).slice(0, 12).map(c => {
+        const s = E.stockByCode(c);
+        return esc(s ? s.name : c);
+      }).join('、');
+      return `<div class="ap-log-item">
+        <div class="ap-log-head">
+          <b>#${rows.length - i} · ${esc(h.date || '')}</b>
+          <span class="ap-status armed">${esc(h.templateName || '')}</span>
+          <span class="muted">换手 ${(Number(h.turnover) * 100).toFixed(1)}% · 成交 ${h.executed}/${h.planned} 笔 · 净值 ${Number(h.nav).toFixed(0)}</span>
+        </div>
+        <div class="ap-desc">入选（${(h.selected || []).length} 只）：${selNames || '—'}</div>
+        ${orders ? `<div class="table-wrap" style="max-height:200px"><table class="ap-orders">
+          <thead><tr><th>方向</th><th>标的</th><th>数量</th><th>金额</th><th>回执</th><th>已实现</th><th>理由</th></tr></thead>
+          <tbody>${orders}</tbody></table></div>` : '<div class="ap-desc">本次无成交。</div>'}
+      </div>`;
+    }).join('');
+    return `<div class="ap-desc">最近 ${rows.length} 次调仓（新的在前）。每到调仓日都会留档，可回看当日的因子入选名单、实际成交与已实现盈亏。</div>${cards}`;
+  }
+
   function renderTrade(state) {
     const m = state.members.find(x => x.id === selectedMemberId);
     if (!m) {
@@ -1842,7 +2457,9 @@
 
     // K 线展示区：选中某只股票后在表单上方画 60 日 K 线 + 成交量 + MA
     const klineBox = klineHTML(state, m);
-    return head + `<div class="subhead">💼 ${esc(m.name)} 的持仓（T+1 按真实交易日）</div>` + holdings + filterBox + klineBox + form + list + marketHTML;
+    return head + renderAutoPilot(state, m, canTrade)
+      + `<div class="subhead">💼 ${esc(m.name)} 的持仓（T+1 按真实交易日）</div>` + holdings
+      + filterBox + klineBox + form + list + marketHTML;
   }
 
   function renderReportModal(state, report) {
@@ -1854,6 +2471,17 @@
     title.textContent = state.phase === 'victory'
       ? '🏆 屠魔成功！A股大魔王倒下了'
       : (state.phase === 'defeat' ? '☠️ 本场挑战失败' : '⚔️ ' + report.date + ' · 收盘战报');
+
+    // 军师自动驾驶贡献归因（只统计开启了托管的队员，避免污染手动交易为主的战报）
+    const attAll = E.autoPilotAttributionAll ? E.autoPilotAttributionAll(state) : null;
+    const attRow = attAll && attAll.enabledCount > 0 ? `<div class="ap-att" style="margin-top:8px">
+        <div class="ap-att-item"><small>托管队员</small><b>${attAll.enabledCount} / ${attAll.activeCount}</b></div>
+        <div class="ap-att-item"><small>自动驾驶合计</small><b class="${attAll.total >= 0 ? 'pnl-up' : 'pnl-down'}">${attAll.total >= 0 ? '+' : ''}${money(attAll.total)}</b></div>
+        <div class="ap-att-item"><small>已实现</small><b class="${attAll.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${attAll.realized >= 0 ? '+' : ''}${money(attAll.realized)}</b></div>
+        <div class="ap-att-item"><small>浮动</small><b class="${attAll.unrealized >= 0 ? 'pnl-up' : 'pnl-down'}">${attAll.unrealized >= 0 ? '+' : ''}${money(attAll.unrealized)}</b></div>
+        <div class="ap-att-item"><small>托管费用</small><b>${money(attAll.fees)}</b></div>
+      </div>
+      <div class="ap-diag">自动驾驶贡献＝军师调仓卖出后的已实现盈亏（已扣费用）＋ 当前由军师选入标的的浮动盈亏，与手动交易分开核算。</div>` : '';
 
     const meta = E.loadMeta();
     const cell = rr => {
@@ -1914,6 +2542,10 @@
         <h3>🧩 本日阵型与羁绊加成</h3>
         <div class="synergy-list">${report.synergies.map(s => `<span class="tag good">${esc(s)}</span>`).join('')}</div>
       </div>` : ''}
+      <div class="codex-section">
+        <h3>🤖 军师自动驾驶贡献</h3>
+        ${attRow || '<div class="muted" style="font-size:11px">本日无队员开启智能托管。开启后这里会显示军师自动调仓的盈亏贡献。</div>'}
+      </div>
       <div class="codex-section">
         <h3>🗣️ 公会频道战报</h3>
         <div class="log-list">${report.lines.map(l => `<div>${esc(l)}</div>`).join('')}</div>
@@ -2083,6 +2715,158 @@
     if (sig) lastMarketSig = sig;
   }
 
+  // ===== 军师自动驾驶：数据准备与执行 =====
+  // 拉取候选池因子面板（实时走 /api/factors 原始值；离线用确定性合成 K 线）
+  async function loadAutoPilotPanel(state, m) {
+    const codes = E.autoPilotUniverse(state, 60);
+    if (!codes.length) throw new Error('没有可用行情的候选标的，请先刷新行情。');
+    const seq = ++apSeq;
+    apLoading = { memberId: m.id, done: 0, total: codes.length };
+    apError = '';
+    render(state);
+    try {
+      const res = await M.fetchAutoPilotPanel(codes, {
+        onProgress: (done, total) => {
+          if (seq !== apSeq) return;
+          apLoading = { memberId: m.id, done, total };
+          render(state);
+        }
+      });
+      if (seq !== apSeq) return null;
+      if (!res.count) throw new Error('因子数据为空，请切换实时行情或稍后重试。');
+      return res;
+    } finally {
+      if (seq === apSeq) { apLoading = null; render(state); }
+    }
+  }
+
+  // 预览：只算不下单
+  async function apPreviewFor(state, m) {
+    try {
+      const res = await loadAutoPilotPanel(state, m);
+      if (!res) return;
+      const built = E.buildAutoPilotPlan(state, m.id, res.panel, { force: true });
+      if (!built.ok) { apError = built.msg || '预览失败'; apPreview = null; render(state); return; }
+      apError = '';
+      apPreview = { memberId: m.id, report: built.report, source: res.source };
+      apReportOpen = true;
+      render(state);
+      if (res.source === 'demo') toast('离线演示：使用合成 K 线演示调仓，非真实行情');
+    } catch (e) {
+      apError = (e && e.message) || '预览失败';
+      render(state);
+    }
+  }
+
+  // 执行：走引擎真实下单（T+1 / 涨跌停 / 佣金 / 持仓上限全部生效）
+  async function apRunFor(state, m, opts) {
+    try {
+      const res = await loadAutoPilotPanel(state, m);
+      if (!res) return null;
+      const r = E.executeAutoPilot(state, m.id, res.panel, Object.assign({ force: true }, opts || {}));
+      apPreview = null;
+      if (!r.ok) { apError = r.msg || '调仓失败'; render(state); return r; }
+      apError = '';
+      apReportOpen = true;
+      toast(r.msg);
+      if (res.source === 'demo') toast('离线演示：本次调仓基于合成 K 线，仅供体验');
+      render(state);
+      E.saveRun(state);
+      return r;
+    } catch (e) {
+      apError = (e && e.message) || '调仓失败';
+      render(state);
+      return null;
+    }
+  }
+
+  // 全队托管：对已开启托管的队员依次调仓
+  async function apRunAll(state) {
+    const targets = E.activeMembers(state).filter(mm => {
+      const s = E.autoPilotStatus(state, mm.id);
+      return s.ok && s.enabled;
+    });
+    if (!targets.length) { toast('没有队员开启智能托管，请先在队员面板里开启。'); return; }
+    try {
+      // 各队员共享同一候选池，只拉一次
+      const first = targets[0];
+      const res = await loadAutoPilotPanel(state, first);
+      if (!res) return;
+      const out = E.runAutoPilots(state, res.panel, { force: true });
+      apPreview = null;
+      apError = '';
+      toast(out.msg);
+      apReportOpen = true;
+      selectedMemberId = first.id;
+      if (res.source === 'demo') toast('离线演示：本次调仓基于合成 K 线，仅供体验');
+      render(state);
+      E.saveRun(state);
+    } catch (e) {
+      apError = (e && e.message) || '全队调仓失败';
+      render(state);
+    }
+  }
+
+  // 结算前检查：只对「已开启托管且到调仓日」的队员拉面板并调仓。
+  // 没有任何队员到期时不发任何请求，避免拖慢普通结算。
+  async function runDueAutoPilots(state) {
+    if (!E.runAutoPilots) return null;
+    const due = E.activeMembers(state).filter(mm => {
+      const s = E.autoPilotStatus(state, mm.id);
+      if (!s.ok || !s.enabled) return false;
+      const tpl = root.AutoPilot && root.AutoPilot.TEMPLATE_BY_ID[s.templateId];
+      if (!tpl) return false;
+      return root.AutoPilot.shouldRebalance({
+        rebalanceFreq: tpl.rebalanceFreq,
+        lastRebalanceDay: (mm.autoPilot || {}).lastRebalanceDay,
+        settledCount: state.settledCount
+      });
+    });
+    if (!due.length) return null;
+    try {
+      const res = await loadAutoPilotPanel(state, due[0]);
+      if (!res || !res.count) return null;
+      const out = E.runAutoPilots(state, res.panel, { force: true });
+      E.saveRun(state);
+      return out;
+    } catch (e) {
+      // 行情不可用时不阻断结算，只在面板上留痕
+      apError = '军师自动调仓跳过：' + ((e && e.message) || e);
+      return null;
+    }
+  }
+
+  // 军师滑块：参数微调（±20% 截断由引擎负责）与风控门限
+  function handleApSlider(input, act) {
+    const state = ctx && ctx.getState();
+    if (!state || !selectedMemberId) return;
+    const field = input.getAttribute('data-field');
+    const val = Number(input.value);
+    if (!field || !isFinite(val)) return;
+
+    if (act === 'ap-tune') {
+      const m = state.members.find(x => x.id === selectedMemberId);
+      if (!m) return;
+      const cur = Object.assign({}, (m.autoPilot || {}).customParams || {});
+      cur[field] = val;
+      const res = E.setAutoPilot(state, selectedMemberId, { customParams: cur });
+      if (res.rejected && res.rejected.length) {
+        // 超范围即截断，静默不打扰；只在最终保存时提示
+      }
+    } else {
+      const res = E.setAutoPilot(state, selectedMemberId, { risk: { [field]: val } });
+      if (!res.ok) { toast(res.msg || '风控设置失败'); return; }
+    }
+    // 滑块拖动频繁：只更新数值显示，不整页重绘（避免拖动卡顿）
+    const row = input.parentElement;
+    const label = row && row.querySelector('b');
+    if (label) {
+      if (field === 'topN') label.textContent = String(Math.round(val));
+      else if (field === 'minAvgAmount') label.textContent = val > 0 ? (val / 1e4).toFixed(0) + '万' : '不启用';
+      else label.textContent = (val * 100).toFixed(0) + '%';
+    }
+  }
+
   function bindEvents() {
     document.addEventListener('click', async ev => {
       const el = ev.target.closest('[data-act]');
@@ -2093,6 +2877,79 @@
       let res;
 
       if (act === 'noop' || act === 'active-toggle') return;
+      // ===== 军师自动驾驶 =====
+      if (act === 'ap-toggle') {
+        const mid = selectedMemberId;
+        if (!mid) return;
+        const want = !!el.checked;
+        res = E.setAutoPilot(state, mid, { enabled: want });
+        if (res.rejected && res.rejected.length) {
+          toast('部分参数超出范围：' + res.rejected.map(x => x.field).join('、'));
+        } else if (res.msg) toast(res.msg);
+        apPreview = null; apError = '';
+        render(state);
+        E.saveRun(state);
+        return;
+      }
+      if (act === 'ap-template') {
+        const mid = selectedMemberId;
+        const tid = el.getAttribute('data-template');
+        if (!mid || !tid) return;
+        res = E.setAutoPilot(state, mid, { templateId: tid });
+        if (res.msg) toast(res.msg);
+        apPreview = null; apError = '';
+        render(state);
+        E.saveRun(state);
+        return;
+      }
+      if (act === 'ap-preview') {
+        const m = state.members.find(x => x.id === selectedMemberId);
+        if (m) await apPreviewFor(state, m);
+        return;
+      }
+      if (act === 'ap-run') {
+        const m = state.members.find(x => x.id === selectedMemberId);
+        if (m) await apRunFor(state, m, { force: true });
+        return;
+      }
+      if (act === 'ap-run-all') { await apRunAll(state); return; }
+      if (act === 'ap-report-toggle') {
+        apReportOpen = !apReportOpen;
+        render(state);
+        return;
+      }
+      if (act === 'ap-tune-toggle') {
+        apTuneOpen = apTuneOpen === selectedMemberId ? null : selectedMemberId;
+        render(state);
+        return;
+      }
+      if (act === 'ap-backtest') { openApBacktest(state); return; }
+      if (act === 'ap-bt-close') { closeApBacktest(); return; }
+      if (act === 'ap-bt-pick') {
+        const tid = el.getAttribute('data-template');
+        if (tid) { apBtToggleTemplate(tid); renderApBacktest(); }
+        return;
+      }
+      if (act === 'ap-bt-run') { await apBtRun(state); return; }
+      if (act === 'ap-log') {
+        const mm = state.members.find(x => x.id === selectedMemberId);
+        if (!mm) return;
+        const body = document.getElementById('ap-log-body');
+        if (body) body.innerHTML = apLogHTML(state, mm);
+        const modal = document.getElementById('ap-log-modal');
+        if (modal) modal.classList.remove('hidden');
+        return;
+      }
+      if (act === 'ap-log-close') {
+        const modal = document.getElementById('ap-log-modal');
+        if (modal) modal.classList.add('hidden');
+        return;
+      }
+      if (act === 'ap-review') {
+        const mm = state.members.find(x => x.id === selectedMemberId);
+        if (mm) downloadReviewReport(state, mm);
+        return;
+      }
       if (act === 'news-tab') {
         const kind = el.getAttribute('data-kind');
         loadNews(kind, kind.startsWith('search') ? newsKeyword : '', null, false);
@@ -2365,6 +3222,8 @@
       }
       else if (act === 'tactic') { res = E.chooseTactic(state, id); }
       else if (act === 'settle') {
+        // 军师自动驾驶：结算前先按目标权重重平衡（盘前下单，结算按收盘价计账）
+        const apDue = state.phase === 'trade' ? await runDueAutoPilots(state) : null;
         res = E.settleDay(state);
         if (res.ok) {
           // A5：结算音效（胜利/失败/普通）
@@ -2378,6 +3237,7 @@
           } else E.saveRun(state);
           render(state);
           renderReportModal(state, res.report);
+          if (apDue && apDue.ran) toast('🤖 结算前已完成军师调仓：' + apDue.ran + ' 名队员');
           return;
         }
       }
@@ -2528,6 +3388,12 @@
         stockKeyword = ev.target.value;
         // 输入法组字中（isComposing）只更新变量不重绘，防止打断中文输入
         if (!ev.isComposing && !imeComposing) scheduleTradeSearch();
+        return;
+      }
+      // 军师参数微调 / 风控滑块：拖动即生效，节流重绘
+      const act = ev.target.getAttribute && ev.target.getAttribute('data-act');
+      if (act === 'ap-tune' || act === 'ap-risk') {
+        handleApSlider(ev.target, act);
       }
     });
     document.addEventListener('compositionstart', () => { imeComposing = true; });
