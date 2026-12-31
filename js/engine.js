@@ -85,6 +85,25 @@
     return out;
   }
 
+  // ===== v2.10 B5 装备栏：持仓按市值 TopN 自动映射装备槽 =====
+  // 槽位无需手动穿脱——买入即装备、卖出即卸下；4 槽全为紫/金装时「紫金齐装」输出 +1%。
+  const EQUIP_SLOTS = 4;
+  function equipmentSlotsOf(state, m) {
+    const merged = {};
+    for (const lot of (m.lots || [])) {
+      const q = state.snapshot && state.snapshot.stocks[lot.code];
+      const price = q && q.price > 0 ? q.price : lot.cost;
+      if (!merged[lot.code]) merged[lot.code] = { code: lot.code, value: 0, tier: rarityOf(lot.code, state) };
+      merged[lot.code].value = round2(merged[lot.code].value + price * lot.qty);
+    }
+    const list = Object.values(merged).filter(p => p.value > 0).sort((a, b) => b.value - a.value);
+    const slots = Array.from({ length: EQUIP_SLOTS }, (_, i) => list[i] || null);
+    const highTier = s => s && (s.tier.id === 'purple' || s.tier.id === 'gold');
+    const golden = slots.filter(highTier).length;
+    const setBonus = slots.every(highTier) ? 1 : 0;
+    return { slots, golden, setBonus };
+  }
+
   // ===== v2.0 B3 时光回放模式 =====
   // 用历史真实行情玩独立迷你周目（state.replay 与主进度完全隔离）
   function createReplay(state, startIdx, days) {
@@ -182,7 +201,9 @@
   function talentPointsOf(m) {
     const t = m.talents || {};
     const spent = (t.dmg || 0) + (t.guard || 0) + (t.fee || 0);
-    return Math.max(0, Math.floor((m.level || 1) / C.talentEveryLevels) - spent);
+    // B5 连胜里程碑奖励（3/7/14/30 连胜各 +1，一次性、永久保留、重置天赋不收回）
+    const streakPts = Array.isArray(m.streakTalents) ? m.streakTalents.length : 0;
+    return Math.max(0, Math.floor((m.level || 1) / C.talentEveryLevels) - spent + streakPts);
   }
   function feeMultiplier(state, member) {
     const lv = (state.techs && state.techs.channel) || 0;
@@ -426,6 +447,7 @@
     // v2.2：每日登录声望（老存档从今天开始计）；累计交易日（每 14 天全员回满血）
     s.lastLoginDate = s.lastLoginDate || '';
     if (typeof s.loginStreak !== 'number') s.loginStreak = 0;   // v2.8 连续登录天数
+    if (!Array.isArray(s.tacticsPresets)) s.tacticsPresets = [null, null, null];   // v2.10 战术预设
     if (typeof s.totalSettledDays !== 'number') s.totalSettledDays = s.settledCount || 0;
     // v2.2 战斗规则重做：旧存档按旧基数生成的 BOSS 血量按新基数等比缩放（保留剩余血量百分比）
     const hpScaleNow = 1 + ((s.chapter || 1) - 1) * C.bossHpGrowthPerChapter;
@@ -495,6 +517,50 @@
     if (!D.FORMATIONS.some(x => x.id === formationId)) return { ok: false, msg: '未知阵型。' };
     state.formation = f.id;
     return { ok: true, msg: '全队切换为「' + f.name + '」：' + f.desc };
+  }
+
+  // ===== v2.10 B7 战术预设：保存/一键应用「姿态 + 阵型 + 军师模板」全队组合 =====
+  function ensureTacticPresets(state) {
+    if (!Array.isArray(state.tacticsPresets)) state.tacticsPresets = [null, null, null];
+    return state.tacticsPresets;
+  }
+  /**
+   * 保存当前配置为预设：抓取队长（或首个出战队员）的姿态、当前阵型、
+   * 首个托管队员的军师模板，存入 3 个槽位之一。
+   */
+  function saveTacticPreset(state, idx, name) {
+    const presets = ensureTacticPresets(state);
+    idx = Math.max(0, Math.min(presets.length - 1, Math.round(Number(idx) || 0)));
+    const actives = activeMembers(state);
+    if (!actives.length) return { ok: false, msg: '没有出战队员，无法保存预设。' };
+    const cap = state.members.find(x => x.id === state.captainId && x.status === 'active') || actives[0];
+    const pilot = actives.find(x => x.autoPilot && x.autoPilot.enabled);
+    presets[idx] = {
+      name: String(name || ('战术' + (idx + 1))).trim().slice(0, 10) || ('战术' + (idx + 1)),
+      stance: cap.stance || 'balanced',
+      formation: state.formation || 'balanced',
+      templateId: pilot ? (pilot.autoPilot.templateId || 'momentum') : null,
+      savedAt: state.snapshot ? state.snapshot.tradeDate : ''
+    };
+    return { ok: true, preset: presets[idx], msg: '预设「' + presets[idx].name + '」已保存到槽位 ' + (idx + 1) + '（' + actives.length + ' 名出战队员的当前配置快照）。' };
+  }
+  /** 一键应用预设到全队：姿态（全员）、阵型（全队）、军师模板（全体托管队员）。 */
+  function applyTacticPreset(state, idx) {
+    const presets = ensureTacticPresets(state);
+    idx = Math.max(0, Math.min(presets.length - 1, Math.round(Number(idx) || 0)));
+    const p = presets[idx];
+    if (!p) return { ok: false, msg: '该槽位还没有保存预设。' };
+    let changed = 0;
+    const actives = activeMembers(state);
+    for (const m of actives) {
+      if (p.stance && m.stance !== p.stance) { const r = setStance(state, m.id, p.stance); if (r.ok) changed++; }
+      if (p.templateId && m.autoPilot && m.autoPilot.enabled && m.autoPilot.templateId !== p.templateId) {
+        const r = setAutoPilot(state, m.id, { templateId: p.templateId });
+        if (r.ok) changed++;
+      }
+    }
+    if (p.formation && state.formation !== p.formation) { const r = setFormation(state, p.formation); if (r.ok) changed++; }
+    return { ok: true, msg: '已应用预设「' + p.name + '」：共切换 ' + changed + ' 项配置（姿态 ' + actives.length + ' 人、阵型、军师模板按需）。' };
   }
 
   function setCaptain(state, memberId) {
@@ -984,6 +1050,9 @@
         if (r && r.dmgBonus) { dmg *= (1 + r.dmgBonus); rarityOwned++; }
       }
       if (rarityOwned) taken *= (1 + Math.min(0.1, rarityOwned * 0.01)); // 紫金装波动代价：每只+1%承伤上限10%
+      // B5 装备栏集齐加成：4 槽全为紫/金装 → 输出 +1%
+      const equip = equipmentSlotsOf(state, m);
+      if (equip.setBonus) dmg *= 1.01;
       // A2 抄底加持：持有 RSI<30 买入的「幸运符」仓位，每只 +1.5% 输出（上限 3 只）
       const blessed = blessingOf(m);
       if (blessed > 0) dmg *= (1 + Math.min(3, blessed) * 0.015);
@@ -991,7 +1060,7 @@
       const badLots = gradePenaltyOf(m);
       if (badLots > 0) taken *= (1 + Math.min(3, badLots) * 0.008);
       return { dmg: round4(dmg), taken: round4(taken), setBonus: maxSet, hot: isHot,
-        blessed, gradePenalty: badLots };
+        blessed, gradePenalty: badLots, equipSet: equip.setBonus, equipGolden: equip.golden };
     }
 
     function bossPhase(bs, mechanic) {
@@ -1176,6 +1245,14 @@
         m.wins = (m.wins || 0) + 1;
         m.streak = (m.streak || 0) + 1;
         m.bestStreak = Math.max(m.bestStreak || 0, m.streak);
+        // B5 连胜里程碑：奖励天赋点（一次性、跨清盘/重置永久保留）
+        const milestone = (D.STREAK_TALENT_MILESTONES || [3, 7, 14, 30])
+          .find(k => m.streak === k && !(m.streakTalents || []).includes(k));
+        if (milestone) {
+          m.streakTalents = [...(m.streakTalents || []), milestone];
+          row.talentPoints = (row.talentPoints || 0) + 1;
+          lines.push('🔥 ' + m.name + ' 连胜 ' + milestone + ' 场！军功嘉奖 1 点天赋点（当前可用 ' + talentPointsOf(m) + ' 点）');
+        }
       } else {
         m.streak = 0;
       }
@@ -2315,6 +2392,7 @@
   return {
     C, D, createGame, createMember, renameMember, toggleActive, reviveMember,
     setStance, setFormation, setCaptain, upgradeTech, setHotSectors, techCost,
+    saveTacticPreset, applyTacticPreset,
     upgradeTalent, respecTalents, talentPointsOf, feeMultiplier, priceWithinLimit,
     titleOf, stanceById, formationById, techById, xpNeeded,
     refreshNav, accountValue, positionsOf, hasAffinity, sellableQty,
@@ -2325,6 +2403,7 @@
     loadMeta, saveMeta, commitRun, saveRun, loadRun, clearRun, hydrate,
     stockByCode, addCustomStock, syncCustomStocks, classById, bossById, tacticById, activeMembers,
     tradeBuyWithMeta, rarityOf, rarityAll, RARITY_TIERS,
+    equipmentSlotsOf, EQUIP_SLOTS,
     createReplay, replayBuy, replaySell, replayNav,
     bossSkillCalendar,
     claimDailyLogin, localDateKey,

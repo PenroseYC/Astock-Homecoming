@@ -152,6 +152,15 @@
     });
   }
   function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+  // v2.10 长局优化：曲线点数超限时等距抽稀（保留首尾），SVG 渲染开销不随存档无限增长
+  function thinPoints(arr, max) {
+    if (!Array.isArray(arr) || arr.length <= (max || 150)) return arr;
+    const cap = max || 150;
+    const out = [];
+    const step = (arr.length - 1) / (cap - 1);
+    for (let i = 0; i < cap; i++) out.push(arr[Math.round(i * step)]);
+    return out;
+  }
   function nav(v) { return Number(v || 0).toFixed(4); }
   function pct(v) { return E.signed((v || 0) * 100, 2) + '%'; }
   function chgPct(v) { return E.signed(v || 0, 2) + '%'; }
@@ -586,15 +595,33 @@
       ? `<div class="hot-row">🔥 快讯热点：${state.hotSectors.map(s =>
           `<button class="tag purple hot-tag" data-act="hot-sector" data-sector="${esc(s)}">${esc(s)} +6%</button>`).join('')}</div>`
       : '<div class="hot-row muted">📰 实时模式下，金十快讯识别到板块词会自动点亮热点加成</div>';
+    // v2.10 B7 战术预设：3 个槽位，保存当前配置快照 / 一键应用到全队
+    const presets = Array.isArray(state.tacticsPresets) ? state.tacticsPresets : [null, null, null];
+    const presetRow = presets.map((p, i) => {
+      const summary = p
+        ? `${esc(p.name)} · ${(D.STANCES.find(s => s.id === p.stance) || {}).name || p.stance} · ${(D.FORMATIONS.find(f => f.id === p.formation) || {}).name || p.formation}${p.templateId ? ' · ' + ((root.AutoPilot.TEMPLATE_BY_ID[p.templateId] || {}).name || p.templateId) : ''}`
+        : `<span class="muted">空槽位</span>`;
+      return `<div class="preset-item">
+        <div><b>.slot ${i + 1}</b> ${summary}</div>
+        <div style="display:flex;gap:4px">
+          <button class="btn btn-mini" data-act="preset-save" data-slot="${i}"
+            title="把队长姿态 + 当前阵型 + 托管军师模板存进这个槽位">💾 存</button>
+          <button class="btn btn-mini" data-act="preset-apply" data-slot="${i}" ${p ? '' : 'disabled'}>⚡ 应用</button>
+        </div>
+      </div>`;
+    }).join('');
     return `<div class="guild-card">
       <div class="formation-list">${formations}</div>
       ${hot}
       <div class="tech-list">${techs}</div>
+      <div class="talent-head" style="margin-top:8px"><span>⚡ 战术预设</span>
+        <span class="muted" style="font-size:10px">存 → 快照当前配置；应用 → 一键切换全队</span></div>
+      <div class="preset-list">${presetRow}</div>
     </div>`;
   }
 
   function curveSVG(curve, view) {
-    const pts = curve || [];
+    const pts = thinPoints(curve || [], 160);
     if (pts.length < 2) return '<div class="muted">结算 1 个交易日后显示曲线</div>';
     // view: power(平均战力净值) | account(成员账户净值均值) | sse | star | member:<id>
     const key = view === 'account' ? 'account'
@@ -669,10 +696,10 @@
             <b>${s.pct}%</b><span class="muted">${money(s.value)}</span></div>`).join('')
           : '<div class="muted">当前全团空仓</div>'}</div>
       </div>
-      <div class="codex-section"><h3>💼 全团合并持仓（${a.holdings.length} 只）</h3>
+      <div class="codex-section"><h3>💼 全团合并持仓（${a.holdings.length} 只${a.holdings.length > 60 ? ' · 显示前 60 只' : ''}）</h3>
         <div class="table-wrap" style="max-height:280px"><table>
           <thead><tr><th>股票</th><th>板块</th><th>合计股数</th><th>市值</th><th>浮盈</th><th>组合权重</th></tr></thead>
-          <tbody>${a.holdings.map(h => `<tr>
+          <tbody>${a.holdings.slice(0, 60).map(h => `<tr>
             <td><span class="stock-name">${esc(h.name)}</span><br><span class="code">${h.code}</span></td>
             <td>${esc(h.sector)}</td><td>${h.qty}</td><td>${money(h.marketValue)}</td>
             <td class="${h.pnl >= 0 ? 'pnl-up' : 'pnl-down'}">${h.pnl >= 0 ? '+' : ''}${money(h.pnl)} (${E.signed(h.pnlPct, 2)}%)</td>
@@ -1699,7 +1726,7 @@
       const r = h.rows.find(x => x.memberId === memberId);
       return r ? r.afterPowerNav : null;
     }).filter(x => x != null);
-    const all = [1, ...pts];
+    const all = thinPoints([1, ...pts], 150);
     if (all.length < 2) return '<div class="muted" style="font-size:11px">结算 1 个交易日后显示战斗力净值曲线</div>';
     const lo = Math.min(...all) - 0.01, hi = Math.max(...all) + 0.01;
     const w = 240, h = 46;
@@ -1789,6 +1816,12 @@
   function talentHTML(state, m) {
     const pts = E.talentPointsOf(m);
     const tl = m.talents || {};
+    // B5 连胜里程碑进度（一次性天赋点奖励）
+    const msList = D.STREAK_TALENT_MILESTONES || [3, 7, 14, 30];
+    const got = Array.isArray(m.streakTalents) ? m.streakTalents : [];
+    const msChips = msList.map(k => got.includes(k)
+      ? `<span class="tag gold">✅ ${k}连胜 +1</span>`
+      : `<span class="muted" style="font-size:10px;border:1px dashed #c8a978;border-radius:6px;padding:1px 6px">${k}连胜</span>`).join(' ');
     return `<div class="talent-bar">
       <div class="talent-head"><span>🎖️ 队员天赋</span>
         <span class="tag ${pts ? 'gold' : ''}">可分配 ${pts} 点</span>
@@ -1804,6 +1837,25 @@
           <span>${t.icon} ${esc(t.name)} <b>${lv}/${C.talentMaxLevel}</b></span><small>${esc(t.desc)}</small>
         </button>`;
       }).join('')}</div>
+      <div class="muted" style="font-size:11px;margin-top:5px">🔥 连胜里程碑（当前连胜 <b>${m.streak || 0}</b> · 最佳 ${m.bestStreak || 0}）：${msChips}</div>
+    </div>`;
+  }
+
+  // v2.10 B5 装备栏：持仓市值 Top4 自动映射槽位，紫金齐装输出 +1%
+  function equipHTML(state, m) {
+    const eq = E.equipmentSlotsOf(state, m);
+    if (!eq) return '';
+    const slot = (s) => s
+      ? `<span class="equip-slot filled" style="border-color:${s.tier.color}"
+           title="${s.tier.name}品阶 · 市值 ${money(s.value)}">
+           <b style="color:${s.tier.color}">${s.tier.name}</b>
+           <span class="code">${esc((E.stockByCode(s.code) || {}).name || s.code)}</span></span>`
+      : `<span class="equip-slot empty"><b>空槽</b><span class="muted">无持仓</span></span>`;
+    return `<div class="equip-bar">
+      <div class="talent-head"><span>🗡️ 装备栏（持仓市值 Top${E.EQUIP_SLOTS} 自动映射）</span>
+        ${eq.setBonus ? '<span class="tag gold">✨ 紫金齐装 · 输出 +1%</span>'
+          : `<span class="muted" style="font-size:10px">紫/金装 ${eq.golden}/${E.EQUIP_SLOTS}</span>`}</div>
+      <div class="equip-slots">${eq.slots.map(slot).join('')}</div>
     </div>`;
   }
 
@@ -2486,6 +2538,7 @@
       `<button class="stance-btn ${(m.stance || 'balanced') === st.id ? 'active' : ''}"
         data-act="stance" data-id="${m.id}" data-stance="${st.id}"
         title="${esc(st.desc)}" ${state.phase !== 'trade' ? 'disabled' : ''}>${st.icon} ${esc(st.name)}</button>`).join('')}</div>
+    ${equipHTML(state, m)}
     ${talentHTML(state, m)}
     <div class="subhead"><span>📈 战斗力净值曲线</span><span class="muted">折算资金 ${money(m.powerNav * C.capitalPerMember)}</span></div>
     ${navSparkline(state, m.id)}`;
@@ -2788,6 +2841,23 @@
         <div class="ach-grid">${D.STANCES.map(s => `<div class="ach"><b>${s.icon} ${esc(s.name)}</b>${esc(s.desc)}</div>`).join('')}</div>
         <div class="ach-grid" style="margin-top:6px">${D.FORMATIONS.map(f => `<div class="ach"><b>${f.icon} ${esc(f.name)}</b>${esc(f.desc)}</div>`).join('')}</div>
         <div class="ach-grid" style="margin-top:6px">${D.TECHS.map(t => `<div class="ach"><b>${t.icon} ${esc(t.name)}</b>${esc(t.desc)}（${t.baseCost} 起，每级 +${t.stepCost} 声望）</div>`).join('')}</div>
+      </div>
+      <div class="codex-section"><h3>⭐ 声望经济一览（v2.10 补充）</h3>
+        <div class="table-wrap"><table>
+          <thead><tr><th>方向</th><th>事项</th><th>数额</th><th>说明</th></tr></thead>
+          <tbody>
+            <tr><td rowspan="3"><b class="pnl-up">收入</b></td>
+              <td>🎁 每日登录</td><td>+${C.dailyLoginRenown}/天</td><td>漏登按天补发，上限 ${C.dailyLoginMaxDays} 天（最高 +${C.dailyLoginRenown * C.dailyLoginMaxDays}）</td></tr>
+            <tr><td>⚔️ 每日结算</td><td>+2 + ⌊累计输出/12⌋</td><td>满编出战再 +1</td></tr>
+            <tr><td>🏆 击破全部值守魔王</td><td>+25</td><td>当周全部指数魔王被击破时</td></tr>
+            <tr><td rowspan="4"><b class="pnl-down">支出</b></td>
+              <td>🧑‍🤝‍🧑 招募队员</td><td>${C.recruitCost}</td><td>每名队员独立 100 万账户</td></tr>
+            <tr><td>🏛️ 公会科技升级</td><td>${D.TECHS.map(t => t.baseCost).join('/')} 起</td><td>每级 +${D.TECHS[0].stepCost || '递增'} 声望（投研/风控/通道各 3 级）</td></tr>
+            <tr><td>💰 清盘重新募资</td><td>20</td><td>满血 10000 复活、净值回归 1.0000</td></tr>
+            <tr><td>↺ 重置队员天赋</td><td>${C.talentRespecCost}</td><td>返还全部已分配点数；连胜奖励点不收回</td></tr>
+          </tbody>
+        </table></div>
+        <p class="muted">战术预设（⚡ 公会作战室）不消耗声望；连胜里程碑（3/7/14/30）奖励的天赋点为军功嘉奖，同样免费。</p>
       </div>
       <div class="codex-section"><h3>五、组合查看器（📊 组合总览）</h3>
         <p>顶部「组合总览」汇总全团资产、折算总战斗力、跨队员合并持仓与板块暴露、净值 vs 双指数收益曲线、累计胜率/回撤/手续费和交易流水，并可一键导出<b>持仓 CSV / 交易流水 CSV</b>。花名册上方实时显示仓位比例与前五大板块暴露。</p>
@@ -3333,6 +3403,14 @@
       else if (act === 'formation') { res = E.setFormation(state, id); }
       else if (act === 'captain') { res = E.setCaptain(state, id); }
       else if (act === 'tech') { res = E.upgradeTech(state, id); }
+      // v2.10 B7 战术预设
+      else if (act === 'preset-save') {
+        const slot = Number(el.getAttribute('data-slot'));
+        const name = window.prompt('给这个战术预设起个名字（最多 10 字）：', '战术' + (slot + 1));
+        if (name == null) return;   // 用户取消
+        res = E.saveTacticPreset(state, slot, name);
+      }
+      else if (act === 'preset-apply') { res = E.applyTacticPreset(state, Number(el.getAttribute('data-slot'))); }
       else if (act === 'talent') { res = E.upgradeTalent(state, id, el.getAttribute('data-branch')); if (res.ok) sfx('levelup'); }
       else if (act === 'respec') { res = E.respecTalents(state, id); }
       else if (act === 'auto-selected') { res = E.autoBuild(state, selectedMemberId); }

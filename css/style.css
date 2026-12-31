@@ -869,3 +869,15 @@ input[type="number"] { width: 68px; }
 .boss-cal-item.warn { background: #ffe9c9; border-color: #e0a34c; color: #8a5a10; font-weight: 700; }
 .boss-cal-item.danger { background: #ffd9d2; border-color: #d95540; color: #a02a1a; font-weight: 700; }
 .boss-cal-note { margin-top: 5px; font-size: 11px; font-weight: 700; color: #a02a1a; }
+
+/* v2.10 B5 装备栏 */
+.equip-bar { margin-top: 8px; }
+.equip-slots { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 4px; }
+.equip-slot { display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 5px 4px; border: 1.5px dashed #c8a978; border-radius: 8px; background: rgba(255, 248, 230, 0.5); font-size: 10px; text-align: center; min-height: 34px; justify-content: center; }
+.equip-slot.filled { border-style: solid; }
+.equip-slot.empty { opacity: 0.55; }
+@media (max-width: 720px) { .equip-slots { grid-template-columns: repeat(2, 1fr); } }
+
+/* v2.10 B7 战术预设 */
+.preset-list { display: flex; flex-direction: column; gap: 4px; margin-top: 4px; }
+.preset-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 5px 8px; border: 1px solid #d8c9a8; border-radius: 8px; background: rgba(255, 248, 230, 0.5); font-size: 11px; }

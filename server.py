@@ -135,7 +135,7 @@ INDUSTRY_TTL = 7 * 24 * 3600   # 行业分类一周更新一次足够（成分�
 # 东财 clist（快，但本环境常被限流）与新浪行业节点（49 个行业、分页稳）互为备份
 INDUSTRY_MARKETS = ["m:1+t:2", "m:0+t:6", "m:0+t:80", "m:1+t:23"]
 SINA_INDUSTRY_LIST_URL = "https://vip.stock.finance.sina.com.cn/q/view/newSinaHy.php"
-SINA_INDUSTRY_MAX_PAGES = 6
+SINA_INDUSTRY_MAX_PAGES = 20   # 单行业最多 20 页 × 100 = 2000 只；原 6 页会截断上千只的大行业（约 2% 覆盖缺口的主因）
 
 
 def industry_map_cached():
@@ -233,7 +233,9 @@ def build_industry_map():
             log("合并东财+新浪后行业映射：%d 只" % len(out))
     if len(out) > 200:
         _disk_write("industry", INDUSTRY_CACHE_KEY, out)
-        log("行业映射已更新：%d 只" % len(out))
+        # v2.10 覆盖率统计：对不上账的行业缺口要能被看见，而不是默默缺失
+        log("行业映射已更新：%d 只（A 股全市场约 5300 只，覆盖率约 %.0f%%）"
+            % (len(out), min(100.0, len(out) / 5300.0 * 100)))
     else:
         log("行业映射拉取不完整（%d 只），本次不落盘" % len(out))
     return out

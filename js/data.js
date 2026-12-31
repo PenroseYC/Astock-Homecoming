@@ -71,6 +71,9 @@
     { id: 'fee', name: '交易天赋', icon: '💹', desc: '每级该队员佣金 -8%（印花税不减）', perLevel: 0.08 }
   ];
 
+  // B5 连胜里程碑：达到连胜数奖励 1 点天赋点（一次性、永久保留）
+  const STREAK_TALENT_MILESTONES = [3, 7, 14, 30];
+
   // 称号阶梯：每 20 级一个称号，色彩从青涩到传说（engine 按 minLevel 取最高一档）
   // tier 用于 UI 分色：0 青铜 1 白银 2 黄金 3 铂金 4 钻石 5 星耀 6 王者 7 传说
   const TITLES = [
@@ -368,6 +371,6 @@
   return {
     CONFIG, BOSSES, CLASSES, STOCKS, SECTORS, BOARD_LIMIT, BOARD_LABEL,
     TACTICS, ACHIEVEMENTS, STANCES, FORMATIONS, TECHS, TALENTS, TITLES,
-    WEEKLY_BOSS_POOL, DEFAULT_BOSSES, SECTOR_BOSSES
+    WEEKLY_BOSS_POOL, DEFAULT_BOSSES, SECTOR_BOSSES, STREAK_TALENT_MILESTONES
   };
 });
