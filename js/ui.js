@@ -35,6 +35,7 @@
   let pendingRenderState = null; // 组字期间暂存待渲染状态，结束后补渲染
   let lastMarketSig = null;      // 上次行情签名：仅在价格真正变化时触发反应动画
   let lastBubbleSig = null;      // v3.0.5 上次气泡签名：每轮行情快照（含首次）都弹实时涨跌气泡
+  let bubbleDeferTimer = null;   // 弹窗打开时的补弹定时器
   // ===== 军师自动驾驶 =====
   let apLoading = null;          // { memberId, done, total } 正在拉因子面板
   let apSeq = 0;                 // 防竞态序号
@@ -3020,8 +3021,20 @@
     const sig = marketSig(state);
     if (sig && lastMarketSig && sig !== lastMarketSig) triggerReactions(state);
     if (sig) lastMarketSig = sig;
-    // v3.0.5 实时涨跌气泡：每轮行情快照都展示（含首次加载与休市时段），签名不变不重弹
-    if (sig && sig !== lastBubbleSig) { showLiveBubbles(state); lastBubbleSig = sig; }
+    // v3.0.5 实时涨跌气泡：每轮行情快照都展示（含首次加载与休市时段），签名不变不重弹。
+    // 弹窗（登录奖励等）打开时推迟：关掉后 1.5s 自动补弹，避免气泡被 modal-mask 压住
+    if (sig && sig !== lastBubbleSig) {
+      if (document.querySelector('.modal-mask:not(.hidden)')) {
+        clearTimeout(bubbleDeferTimer);
+        bubbleDeferTimer = setTimeout(() => {
+          if (!document.querySelector('.modal-mask:not(.hidden)') && sig === lastBubbleSig + '') {
+            showLiveBubbles(state); lastBubbleSig = sig;
+          }
+        }, 1500);
+      } else {
+        showLiveBubbles(state); lastBubbleSig = sig;
+      }
+    }
   }
 
   // ===== 军师自动驾驶：数据准备与执行 =====
