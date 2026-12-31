@@ -144,15 +144,13 @@ async function main() {
     ok((await evalJson(`!document.getElementById('recruit-modal').classList.contains('hidden')`)) === true, '招募弹窗打开');
     await clickAndWait('[data-act="do-recruit"]', 800);
     ok((await evalJson(`document.querySelectorAll('.hero-slot').length`)) >= 1, '花名册出现队员');
-    // checkbox：手动置 checked 并触发 change（与真实用户点击走同一委托路径）
-    await clickAndWait('input[data-act="active-toggle"]', 700);
+    // v2.10：招募即默认上阵（active=true）——不要点击勾选框，点了反而下阵
     const toggleState = await evalJson(`(() => {
       const el = document.querySelector('input[data-act="active-toggle"]');
-      return JSON.stringify({ checked: el ? el.checked : null,
-        toast: (document.getElementById('toast') || {}).textContent || '' });
+      return JSON.stringify({ checked: el ? el.checked : null });
     })()`);
     ok((await evalJson(`document.querySelector('input[data-act="active-toggle"]').checked`)) === true,
-      '队员派上阵', toggleState);
+      '队员默认已上阵（active=true）', toggleState);
 
     // 左栏公会面板诊断信息（失败时用于定位）
     const guildInfo = await evalJson(`(() => {

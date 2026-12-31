@@ -2,7 +2,7 @@
  * 策略：HTML / JS / CSS network-first（始终拿最新，失败回退缓存），
  *       图片等其它静态 cache-first；API 不缓存；断网时用缓存的 index.html 兜底。
  * 注意：每次发布静态资源更新请递增 CACHE 版本号。 */
-const CACHE = 'battlestock-v2.12';
+const CACHE = 'battlestock-v2.13';
 const ASSETS = [
   './',
   './index.html',

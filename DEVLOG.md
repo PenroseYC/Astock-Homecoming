@@ -540,3 +540,31 @@
 - 推演实测：近 5 日日均 3 万输出 → D+1 进狂暴（承伤 100→120 HP）、D+2 进终局（135 HP）、D+4 血量归零不穿负。
 - earlyRage 实测：55% 血量即狂暴（常规阈值下仍是常规）；30% 即终局（常规魔王同路径仍在狂暴）。
 - 文档：PLAN.md B6/B8 勾销、统筹表更新、版本 v2.12。
+
+## 2026-12-31 · v3.0.0 收官：B5/B7/P3 全量交付 + else-if 链断裂修复 + CDP 冒烟入库
+
+**背景**：统筹排期表清零轮次。财报因子（ROE 等）因无财报数据源按用户指示不做。资源版本 `?v=2.13` / SW `battlestock-v2.13`。
+
+**B5 装备槽 + 连胜天赋**（engine + ui + data）：
+- `equipmentSlotsOf`：持仓按市值 Top4 自动映射装备槽（买入即装备、卖出即卸下）；4 槽全紫/金装时「紫金齐装」输出 +1%（计入 mults，战报可见 `equipSet`）。
+- 连胜里程碑 3/7/14/30：结算达成各奖励 1 点天赋点（`streakTalents` 一次性永久，重置天赋不收回）；`talentPointsOf` 计入；天赋面板展示里程碑进度芯片与当前/最佳连胜。
+
+**B7 战术预设 + 声望经济**（engine + ui）：
+- `saveTacticPreset/applyTacticPreset`：3 槽位——保存队长姿态 + 当前阵型 + 托管军师模板快照；一键应用到全队出战队员。`tacticsPresets` 随存档迁移。
+- 图鉴新增「声望经济一览」：收入（登录/结算/击破）与支出（招募/科技/重募/重置天赋）明细表。
+
+**P3 工程化**：
+- `thinPoints` 曲线抽稀（>150 点等距采样保留首尾）；navSparkline/curveSVG 接入；合并持仓表截断 60 只。
+- 行业覆盖根因修复：新浪行业分页上限 6→20 页（原 6 页截断上千只大行业，即约 2% 缺口的主因）；预热完成后输出覆盖率日志。
+- **tests/cdpSmoke.js 真实浏览器冒烟入库**：净拷贝 + 隔离端口 + Edge/Chrome headless CDP 真实点击——招募→买茅台→装备栏→结算→战报回顾→魔王日程→预设→组合总览筛选→零 JS 报错，17 项断言。
+
+**⚠️ 重大回归修复：click 委托 else-if 链断裂**：
+- **根因**：v2.9 插入战报回顾时用了 4 个独立 if（非 else-if），把延续自 v1.0 的委托链切成两条——**链 A（revive/talent/tech/buy/auto-selected 等全部 res 型分支）的统一尾部（toast/saveRun/render）自此不可达**，被链 B 兜底 `else return` 短路；线上靠 20s 行情轮询的 render 掩盖，仅在真实浏览器 CDP 验收中暴露。
+- **修复**：战报回顾 4 处 + 名人堂/时光回放/侦察 7 处独立 if 全部并入 else-if 链；兜底 `else return` 改空兜底；尾部改为「res 存在才 saveRun/render」。
+- **教训已写进代码注释**：在 else-if 委托链中插入处理分支必须用 else-if。
+
+**验收**：
+- 新增 `tests/calendarReplay.test.js` 32 项（v2.9 时已入库）；本轮 B5/B7 逻辑经桩复现脚本与 CDP 全链路验证。
+- 全量 13 套件全绿（含 cdpSmoke 17 项真实浏览器断言）；`node --check` 全 JS + `py_compile` 通过。
+- 隔离环境试运行：server 8799 全 API 探活——health/market/calendar/universe/constituents/sectors/history/save/quotes/search（编码后）/index/静态 全部 200，腾讯主源 ok（quoteTime 实时推进）。
+- 试运行中发现并解决：验收隔离环境 python 缺 numpy（`/api/indicators` 500）——`python -m pip install numpy` 后恢复；前端另有本地降级兜底，用户侧不受影响。
