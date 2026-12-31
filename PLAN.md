@@ -86,6 +86,21 @@
   - **前端防御**：`validKlines` 非数组防御；回测面板缓存键独立 `panelKey`，面板对象纯净。
   - **SW 修复**：预缓存 URL 带 `?v=` 与 index.html 对齐（旧列表预缓存永不命中的浪费）；缓存名升 `battlestock-v3.0.2`。
   - **版本信息**：`manifest.json` 新增 `version: 3.0.2`；README 徽章同步。
+- **v3.0.6 外科手术式刷新（当前版本，2026-12-31）**：
+  - **区块写入器** `sectionWriter`：authored HTML 未变化的区块直接跳过 innerHTML 写入（11 个热路径区块接入），变化时写入并恢复可滚动子元素滚动位置——解决「每 20s 行情轮询整页重绘 → 界面抖动 / 选股滚动被打断」。
+  - **news-slot 专项**：后台轮询快讯不再渲染「加载中」中间态（此前每轮「原内容→转圈→原内容」双重重写）。
+  - **实测**：CDP 双观测（节点标记 + 内容对比）——boss/guild/tactic/sector-boss/news 五区块轮询后节点原封未动，仅 health-slot 因数据年龄计数合法重写；休市时段页面完全静止。
+- **v3.0.5 盘中实时涨跌气泡（2026-12-31）**：
+  - 每轮行情快照（含首次加载/休市）队员头像弹出**组合实时涨跌幅**、魔王弹出**指数涨跌幅**；≥1% 追加三档台词、≥3% 金色强调，红涨绿跌，3.6s 自动淡出。
+  - 视觉调优：数字 19px 加粗 + 弹窗打开时推迟 1.5s 补弹（避免被 modal-mask 压住）。
+  - **踩坑**：气泡内嵌宿主容器会被 fetchUniverse/新闻刷新的 innerHTML 重建清除——DOM 桩测不到，靠 CDP 探针（文档创建时埋 appendChild 钩子）实锤后改 `position: fixed` 挂 body。
+  - `tests/cdpSmoke.js` 新增气泡真实浏览器断言（17→18 项）。
+- **v3.0.4 项目更名（2026-12-31）**：「打倒A股大魔王」→ **Astock-Homecoming**（60 处，与仓库名对齐；游戏内魔王剧情文案与历史发布文档有意保留；内部标识 `app: 'battlestock'`/SW 前缀/localStorage 键不变）。
+- **v3.0.3 军师 universe 接缝回归修复 + 启动器（2026-12-31）**：
+  - **根因**：v3.0.2 存档瘦身把 universe 剔除后，main.js 的 `fetchUniverse` 重建漏掉重新 `syncCustomStocks`——沪深300成分 `stockByCode` 恒为 null，引发「队员小灵通无法选中 · 操作异常」崩溃；专精加成/装备套装/军师板块封顶同时静默失效。
+  - **修复（双保险）**：main.js 补重注册（根因）+ 新增 `stockMetaOf` 快照元数据兜底（tradeBuy/tradeSell/持仓表/选股 toast 接入，顺带解锁 universe 股票手动买卖）。
+  - **回归测试**：`tests/universeMeta.test.js` 9 项（真实存档复现 + boot 序列模拟）。
+  - **启动器**：`start.bat` 升级（GBK 编码修中文乱码 / 端口占用检测 / 2s 自动开浏览器）+ 桌面快捷方式「Astock-Homecoming」。
 - **v2.6 数据源整改：减少对东财的依赖（2026-12-31）**：
   - **现状审计**：腾讯是主源（快照 + K 线），东财只在三处出现——K 线兜底、行业分类、全市场搜索。
   - **搜索改腾讯主源**：`smartbox.gtimg.cn/s3` 返回 `市场~代码~名称~拼音~GP-A`，可直接替代东财 suggest；现已「腾讯优先、东财兜底」，接口响应标注 `source`。
@@ -124,11 +139,13 @@
   - BOSS 血量重标定（指数魔王 13~16 万、板块魔王 11~13.5 万）；旧存档等比缩放；RPG 旧伤害倍率不再叠加到伤害（见待决策）。
   - 红涨绿跌配色修复（涨红跌绿；顶栏 chip / 行情条 / 光晕 / 气泡）。
 
-## 四、当前版本状态（v3.0.2，截至 2026-12-31）
+## 四、当前版本状态（v3.0.6，截至 2026-12-31）
 
-- **测试矩阵**：引擎 `tests/engine.test.js` 15 项 + `tests/strategies.test.js` 13/13 + `tests/indicators.test.js` 15/15；军师自动驾驶 `tests/factors.test.js` 69/69、`tests/autoPilot.test.js` 104/104、`tests/autoPilotBacktest.test.js` 66/66、`tests/autoPilotEngine.test.js` 18/18、`tests/autoPilotProtective.test.js` 55/55、`tests/autoPilotUi.test.js` 14/14、`tests/uiSmoke.test.js` 40/40、`tests/calendarReplay.test.js` 32/32、`tests/factor_parity.py` 36/36；本地合计 **477 断言全绿**，另 `tests/cdpSmoke.js` 真实浏览器冒烟 17 项（随 v3.0.0 入库），总计 **494**；全部 JS `node --check`（16 文件）+ `py_compile` 通过。
+- **测试矩阵**：engine 15 + strategies 13 + indicators 15 + factors 69 + autoPilot 104 + autoPilotBacktest 66 + autoPilotEngine 18 + autoPilotProtective 55 + autoPilotUi 14 + uiSmoke 40 + calendarReplay 32 + universeMeta 9（v3.0.3 起入库）= **450 项**；`tests/factor_parity.py` 36 项 → 本地合计 **486 断言全绿**；另 `tests/cdpSmoke.js` 真实浏览器冒烟 **18 项**（v3.0.5 起含实时涨跌气泡断言），总计 **504**；全部 JS `node --check` + `py_compile` 通过。
 - **运行环境**：`python server.py`（默认 8765，API 同源 `/api`）；已支持 8766 等任意端口（API 基址优先同源）。行业映射在启动后由后台线程预热，不阻塞首个请求。**默认仅允许本机访问**（Host/Origin/静态三重白名单，v3.0.2）。
-- **前端版本**：`index.html` 资源 `?v=2.13`，`sw.js` 缓存 `battlestock-v3.0.2`（预缓存 URL 已带 `?v=` 对齐）；`manifest.json` version **3.0.2**。
+- **前端版本**：`index.html` 资源 `?v=3.0.6`，`sw.js` 缓存 `battlestock-v3.0.6`（预缓存 URL 已带 `?v=` 对齐）；`manifest.json` version **3.0.6**。
+- **启动方式**：双击桌面快捷方式「Astock-Homecoming」或 `start.bat`（端口占用检测 + 2s 自动开浏览器，v3.0.3）；关闭窗口即停止服务，存档权威副本 `data/save.json`。
+- **项目更名**：v3.0.4 起「打倒A股大魔王」→ **Astock-Homecoming**（与仓库名对齐）。
 - **用户存档**：已迁移至 v2.2+（HP 补齐 10000、BOSS 血量重标定、当日登录声望已领）；v2.3+ 额外补齐每名队员的 `autoPilot` 字段（默认关闭，幂等不覆盖已有配置）；v3.0.2 起存档不再持久化 `snapshot`/`universe`（启动自动重建，旧档首次保存时自动瘦身）。
 - **v2.2.1 已决议**（2026-12-30）：① RPG 旧倍率全部恢复参与战斗；② 旧魔王机制（smallcap/bluechip/earlyRage 等）照旧生效；③ 血条沿用牧师/计策回血，并新增**每 14 个交易日（跨周目累计）自动回满血**（`state.totalSettledDays`）。
 
@@ -147,10 +164,10 @@
 8. ~~**战报复盘**~~ → **已完成（v2.9.0，2026-12-31）**：左栏「📅 战报回顾」逐日回看历史结算明细（复用结算战报渲染，回放模式显示历史战后魔王血量、隐藏当前归因，支持前/后一日导航）；组合总览交易流水新增按交易日筛选下拉（最多展示 30 笔）。
 
 ### C. P3 · 体验与工程化
-9. ~~**前端自动化回归**~~ → **已落地**：`tests/uiSmoke.test.js`（40 项，覆盖空存档/招募/交易/各弹窗/侦察兵/鉴宝/K线/结算/终局/旧存档）+ `tests/autoPilotUi.test.js`（14 项，军师面板交互）用最小 DOM 桩加载真实 `ui.js`；**CDP 真实浏览器点击已入库**（`tests/cdpSmoke.js`，v3.0.0，17 项断言：招募→买茅台→装备栏→结算→战报回顾→魔王日程→预设→组合总览筛选→零 JS 报错）。
+9. ~~**前端自动化回归**~~ → **已落地**：`tests/uiSmoke.test.js`（40 项，覆盖空存档/招募/交易/各弹窗/侦察兵/鉴宝/K线/结算/终局/旧存档）+ `tests/autoPilotUi.test.js`（14 项，军师面板交互）用最小 DOM 桩加载真实 `ui.js`；**CDP 真实浏览器点击已入库**（`tests/cdpSmoke.js`，v3.0.0 入库 17 项、v3.0.5 起含气泡断言共 18 项：招募→买茅台→装备栏→结算→战报回顾→魔王日程→预设→组合总览筛选→零 JS 报错）。
 10. ~~**性能与体积**~~ → **已完成（v3.0.0，2026-12-31）**：`thinPoints` 曲线抽稀（>150 点等距采样保留首尾）；合并持仓表截断 60 只；流水表已限 30 笔。
-11. ~~**一键启动脚本**~~ → 已有 `start.bat` / `start.sh` / Dockerfile / docker-compose。
-12. **部署提醒**：每次发布静态资源变更需同步递增 `sw.js` 的 `CACHE` 与 `index.html` 的 `?v=`（现为 **v2.13**），并重启 `server.py` 加载后端改动。
+11. ~~**一键启动脚本**~~ → **已完成（v3.0.3）**：`start.bat` 升级（端口占用检测、自动开浏览器、GBK 修中文乱码）+ 桌面快捷方式；`start.sh` / Dockerfile / docker-compose 保持。
+12. **部署提醒**：每次发布静态资源变更需同步递增 `sw.js` 的 `CACHE` 与 `index.html` 的 `?v=`（现为 **v3.0.6**），并重启 `server.py` 加载后端改动。
 13. ~~**军师 Phase 2（回测与复盘）**~~ → **已完成**，见 `PLAN_AutoStockSelection.md`：回测引擎与面板、贡献归因、调仓日志时间线、模板微调面板、复盘报告导出。
 14. ~~**军师 Phase 3：价格止损/止盈、事后 5/10/20 日表现打分**~~ → **已完成（v2.7.0，2026-12-31）**：强制离场层每次结算即检（绕过换手、遵守 T+1、回测逐日检查）；打分在命中窗口的结算日收盘固化并展示于调仓日志。剩余军师留白仅：ROE/负债/现金流/股息率因子（需财报数据源）。
 
@@ -166,12 +183,14 @@
 | ~~P2~~ | ~~魔王技能日历~~ | 主计划 B6 | **✅ v2.9.0 已交付**（近 5 日均值推演阶段切换，魔王卡预告） |
 | P2 | ROE/负债/现金流/股息率因子 | 军师 | 需财报数据源，解锁「质量护城河」模板 |
 | ~~P1~~ | ~~README/manifest 版本信息同步（v2.7~v3.0.2 亮点 + 过时「诚实说明」修正）~~ | 工程 | **✅ 本次已交付（v3.0.2）** |
-| P1 | GitHub 同步：提交并推送 master（本地领先 5 个提交）+ 打 v3.0.2 Release | 工程 | 纯净版已另存 `battlestock-2026-12-31-v3.0.2` |
+| P1 | GitHub 同步：提交并推送 master（本地领先 origin/main **11 个提交**，v3.0.3~v3.0.6）+ 打 v3.0.6 Release | 工程 | 纯净版已另存 `battlestock-2026-12-31-v3.0.2` |
 | P2 | 访问白名单配置化 | 工程 | v3.0.2 安全加固后 server 默认仅本机可访问；局域网/VPS 部署需把 Host/Origin/静态白名单改为配置项（`config.local.json`） |
 | P2 | 回测成交量约束 | 军师 | 回测已含基准超额与滑点（v2.8.0），仍不含成交量约束 |
 | ~~P2~~ | ~~装备槽/天赋解锁、声望经济+战术预设~~ | 主计划 B5/B7 | **✅ v3.0.0 已交付** |
 | ~~P3~~ | ~~长局性能优化~~ | 主计划 C10 | **✅ v3.0.0 已交付**（曲线抽稀+表格截断） |
 | ~~P3~~ | ~~补齐 2% 标的行业、CDP 真实浏览器回归~~ | 军师/工程 | **✅ v3.0.0 已交付**（新浪行业分页上限 6→20 页修根因 + 覆盖率日志；tests/cdpSmoke.js 真实浏览器冒烟入库并全绿） |
+| ~~P1~~ | ~~军师 universe 接缝回归修复、项目更名、启动器升级、实时涨跌气泡、外科手术式刷新~~ | 工程/体验 | **✅ v3.0.3~v3.0.6 已交付**（详见 DEVLOG 对应条目） |
+| P2 | 盘中刷新体感实测（下一交易日开盘） | 工程 | v3.0.6 外科手术式刷新的盘中体感待实测；若仍有卡顿，候选优化为 health-slot「数据年龄」量化更新（每 60s 一档） |
 
 ## 六、验证清单（每次改动必跑）
 
