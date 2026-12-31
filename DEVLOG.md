@@ -28,6 +28,7 @@
 | **v3.0.3** | 12-31 | **军师 universe 接缝回归修复**（v3.0.2 引入）+ 全版本接缝审计 |
 | **v3.0.4** | 12-31 | **项目更名「打倒A股大魔王」→ Astock-Homecoming**（与仓库名对齐） |
 | **v3.0.5** | 12-31 | **盘中实时涨跌气泡**：行情刷新即弹，队员=组合涨跌幅、魔王=指数涨跌幅 |
+| **v3.0.6** | 12-31 | **外科手术式刷新**：内容未变的区块跳过重绘，解决整页抖动/选股滚动被打断 |
 
 ---
 
@@ -698,17 +699,30 @@
 
 **验证**：全量 12 套件全绿；`node --check` 通过；CDP 真实浏览器冒烟（提交后含气泡断言）通过。
 
+## 2026-12-31 · v3.0.6 外科手术式刷新（本次更新）
+
+**背景**：用户反馈「每次行情刷新整个界面都跟着动，选股滑动、打字完全没法进行」——20s 行情轮询触发全页 render，所有区块无条件 innerHTML 重建：内容没变的区块也被重画（闪动、悬停丢失、滚动位置重置、动画重启）。
+
+**实现（js/ui.js）**：
+- 新增 `sectionWriter(id)` 区块写入器：新 authored HTML 与上次一致时**直接跳过写入**（零 DOM 操作）；变化时写入后按序恢复可滚动子元素的滚动位置（`captureScrolls` / `restoreScrolls`，按容器内节点序号匹配）。
+- 接入全部 11 个热路径区块：boss-list / news-slot / guild-slot / tactic-slot / squad-slot / trade-slot / health-slot / risk-slot / strategist-slot / scout-slot / sector-boss-slot——各渲染函数仅把 `getElementById(...)` 换成 `sectionWriter(...)`，零逻辑改动。
+- **news-slot 专项修复**：后台轮询快讯（`refreshNews → loadNews(opts.background)`）不再渲染「加载中」中间态——此前每轮轮询 news-slot 都经历「原内容→转圈→原内容」的双重重写；用户主动点标签/搜索仍保留转圈反馈。
+
+**效果（CDP 探针双观测实测：节点标记 + 内容对比）**：轮询重绘后 boss/guild/tactic/sector-boss/news 五区块 **DOM 节点原封未动**（`NODE_KEPT / content_SAME`），仅 health-slot 因「数据年龄」实时计数合法重写。休市时段页面完全静止；盘中只有价格相关内容局部更新。
+
+**验证**：全量 12 套件全绿；CDP 真实浏览器冒烟 18/18；`node --check` 通过。资源版本升至 `?v=3.0.6` / SW `battlestock-v3.0.6` / manifest 3.0.6。
+
 ---
 
-## 当前状态（v3.0.5 · 2026-12-31）
+## 当前状态（v3.0.6 · 2026-12-31）
 
-**版本线**：v1.0 纯净版 → v1.1~v2.0 路线图全量 → v2.2 战斗规则重做 → v2.3~v2.9 军师自动驾驶全链路 → v3.0.0 收官（B5/B7/P3）→ v3.0.1 稳定性 → v3.0.2 性能与安全 → v3.0.3 军师 universe 接缝回归修复（+ 启动器升级：start.bat 自动开浏览器/端口检测 + 桌面快捷方式）→ v3.0.4 项目更名 Astock-Homecoming → **v3.0.5 盘中实时涨跌气泡（含视觉调优与弹窗遮挡修复）**。
+**版本线**：v1.0 纯净版 → v1.1~v2.0 路线图全量 → v2.2 战斗规则重做 → v2.3~v2.9 军师自动驾驶全链路 → v3.0.0 收官（B5/B7/P3）→ v3.0.1 稳定性 → v3.0.2 性能与安全 → v3.0.3 军师 universe 接缝回归修复（+ 启动器升级：start.bat 自动开浏览器/端口检测 + 桌面快捷方式）→ v3.0.4 项目更名 Astock-Homecoming → v3.0.5 盘中实时涨跌气泡（含视觉调优与弹窗遮挡修复）→ **v3.0.6 外科手术式刷新**。
 
 **测试矩阵（12 套件全绿）**：
 - engine 15 / strategies 13 / indicators 15 / factors 69 / autoPilot 104 / autoPilotBacktest 66 / autoPilotEngine 18 / autoPilotProtective 55 / autoPilotUi 14 / uiSmoke 40 / calendarReplay 32 / universeMeta 9 / factor_parity 36（Python）
 - 另有 `tests/cdpSmoke.js` 真实浏览器 CDP 冒烟 **18 项**（v3.0.5 起含「实时涨跌气泡出现」断言）；`node --check` 全 JS + `py_compile` 通过。
 
-**资源版本**：`index.html ?v=3.0.5` / SW `battlestock-v3.0.5`（JS/CSS network-first，改动强刷即生效；SW 缓存名单升级时需递增缓存名）。
+**资源版本**：`index.html ?v=3.0.6` / SW `battlestock-v3.0.6`（JS/CSS network-first，改动强刷即生效；SW 缓存名单升级时需递增缓存名）。
 
 **维护规则（历轮踩坑沉淀）**：
 1. else-if 事件委托链中插入分支必须用 `else-if`，独立 `if` 会短路统一尾部（v2.9/v3.0.0 教训）。
