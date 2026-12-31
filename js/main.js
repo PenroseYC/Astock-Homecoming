@@ -95,11 +95,11 @@
       E.saveRun(state);
     }
     E.syncCustomStocks(state); // 恢复自选股注册表（stockByCode 依赖）
-    // v2.2 每日登录赠送声望（30 × 累计天数，每天仅首次发放）
+    // v2.2 每日登录赠送声望（30 × 累计天数，每天仅首次发放）；v2.8 升级为弹窗
     const loginGift = E.claimDailyLogin(state);
     if (loginGift.ok) {
       E.saveRun(state);
-      UI.toast(loginGift.msg);
+      UI.showLoginGift(loginGift, state);
     }
     // v2.1 股票池扩容：启动时拉沪深300名单并入 state.universe（随存档持久化，下次秒开）
     M.fetchUniverse().then(res => {

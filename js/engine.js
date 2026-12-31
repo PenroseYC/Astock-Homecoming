@@ -267,6 +267,7 @@
       proxyBase: opts.proxyBase || C.proxyBase,
       renown: C.initialRenown,
       lastLoginDate: '',   // 每日登录声望领取日期（YYYY-MM-DD）
+      loginStreak: 0,      // 连续登录天数（断签重置；v2.8）
       totalSettledDays: 0, // 跨周目累计结算交易日（每 14 天全员自动回满血）
       members: [],
       bosses: {},
@@ -424,6 +425,7 @@
     }
     // v2.2：每日登录声望（老存档从今天开始计）；累计交易日（每 14 天全员回满血）
     s.lastLoginDate = s.lastLoginDate || '';
+    if (typeof s.loginStreak !== 'number') s.loginStreak = 0;   // v2.8 连续登录天数
     if (typeof s.totalSettledDays !== 'number') s.totalSettledDays = s.settledCount || 0;
     // v2.2 战斗规则重做：旧存档按旧基数生成的 BOSS 血量按新基数等比缩放（保留剩余血量百分比）
     const hpScaleNow = 1 + ((s.chapter || 1) - 1) * C.bossHpGrowthPerChapter;
@@ -1683,22 +1685,28 @@
     return y + '-' + mo + '-' + da;
   }
   function claimDailyLogin(state, now) {
-    if (!state) return { ok: false, days: 0, amount: 0, msg: '无存档' };
+    if (!state) return { ok: false, days: 0, amount: 0, streak: 0, msg: '无存档' };
     const today = localDateKey(now || new Date());
-    if (state.lastLoginDate === today) return { ok: false, days: 0, amount: 0, msg: '今日登录声望已领取' };
+    if (state.lastLoginDate === today) return { ok: false, days: 0, amount: 0, streak: state.loginStreak || 0, msg: '今日登录声望已领取' };
     let days = 1;
+    let streak = 1;                 // 连续登录天数：断签重置为 1（与补发天数区分开）
     if (state.lastLoginDate) {
       const last = new Date(state.lastLoginDate + 'T00:00:00');
       if (!isNaN(last.getTime())) {
         const diff = Math.round((new Date(today + 'T00:00:00').getTime() - last.getTime()) / 86400000);
         days = diff > 0 ? diff : 1;
+        streak = diff === 1 ? (state.loginStreak || 0) + 1 : 1;
       }
     }
     days = Math.max(1, Math.min(days, C.dailyLoginMaxDays || 30));
     const amount = days * (C.dailyLoginRenown || 30);
     state.renown = (state.renown || 0) + amount;
     state.lastLoginDate = today;
-    return { ok: true, days, amount, msg: '🎁 每日登录赠送声望 +' + amount + '（累计 ' + days + ' 天）' };
+    state.loginStreak = streak;
+    return {
+      ok: true, days, amount, streak,
+      msg: '🎁 每日登录赠送声望 +' + amount + '（累计 ' + days + ' 天 · 连续 ' + streak + ' 天）'
+    };
   }
 
   // ===== 军师自动驾驶（自动选股买卖）=====

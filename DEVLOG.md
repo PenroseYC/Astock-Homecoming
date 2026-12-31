@@ -494,3 +494,28 @@
 - 回测有效性实测：70 日缓涨建仓 + 25 日每日 -4.5% 暴跌场景，开启 -15% 止损后触发 19 次离场，最终净值 0.495 vs 不开启 0.387，最大回撤 57.3% vs 66.6%。
 - engine 打分实测：demo 模式连续 20 个结算日，d5/d10/d20 依次在 dayIndex+5/+10/+20 的结算日固化。
 - 文档：PLAN.md 第五节新增「D. 统筹排期」（主计划 P2/P3 与军师留白项合并优先级表）；`PLAN_AutoStockSelection.md` 留白清单同步勾销。
+
+## 2026-12-31 · v2.8.0 界面强化 + 回测基准超额与滑点建模
+
+**背景**：统筹排期表的 P1 两项一次交付。资源版本 `?v=2.11` / SW `battlestock-v2.11`。
+
+**登录奖励弹窗 + 连续登录**（`js/engine.js` + `js/ui.js` + `js/main.js` + `index.html`）：
+- `claimDailyLogin` 新增连续登录天数：昨日有登录 → `state.loginStreak + 1`，断签重置 1（与补发天数 `days` 语义分离）；`migrateState`/`createGame` 补默认 0。
+- boot 领取成功时从 toast 升级为 `#login-modal` 弹窗：+声望金额、漏登补发天数、连续登录 N 天（≥3 天带 🔥）、距休整进度。
+- UI 导出 `showLoginGift` / `restDaysText`。
+
+**14 日休整进度**（`js/ui.js`）：
+- 新增 `restDaysText(state)`：`14 − totalSettledDays % 14`，恰逢休整日显示「今日季度休整：全员血量已回满」。
+- 交易台 account-grid 新增第 4 格「🌙 距季度休整」（与总战斗力/血量/现金同排）。
+
+**回测基准超额收益 + 滑点建模**（`js/autoPilot.js` + `js/ui.js`）：
+- `autoPilotBacktest` 新增 `benchKlines` / `benchName` / `slippage` 输入。基准锚点取回测起点前最近的基准收盘，基准净值归一 1.0000；curve 每点带 `benchNav`。
+- 统计新增 `benchTotalReturn` / `excessReturn`（= 军师总收益 − 基准收益，同窗直减）/ `slippageCost` / `benchPoints`；返回体带 `benchName`。
+- 滑点：买入开盘价 ×(1+s)、卖出 ×(1−s)，持仓成本与已实现盈亏均按含滑点价记账（决策与订单规划不受滑点影响——只影响成交，符合真实）。
+- 基准数据源零服务端改动：`/api/history?code=sse` 本就经 `INDEX_SECIDS` 直查指数。回测面板新增「对比基准」下拉（上证/沪深300/科创50/创业板指/中证1000）与「滑点」下拉（无/0.1%/0.2%/0.5%）。
+- 曲线 SVG 叠加灰色虚线基准线（nav 与 benchNav 合并定标）；对比表新增「基准收益 / 超额收益 / 滑点成本」三行。
+
+**验证**：`tests/autoPilotBacktest.test.js` 66 项全绿（新增滑点 6 项：开启后净值更低/成本>0/决策次数不变；基准 6 项：超额=总−基准/curve 对齐/非法数据安全忽略）；全量 11 套件全绿 + `node --check` + `py_compile` 通过。
+- 滑点实测：0.5% 单边滑点使 finalNav 1.2898 → 1.2829，累计滑点成本 5617 元。
+- 基准实测：合成指数回测 `benchTotalReturn` 12.51%、`excessReturn` 16.47%（= 总收益 28.98% − 基准）。
+- 文档：PLAN.md A4 勾销 + 统筹表 P1 两项标记已交付；版本 v2.11。

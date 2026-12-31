@@ -272,5 +272,53 @@ function makePanel(n, days, opts) {
   ok(r.curve.every(c => c.cash >= -0.01), '现金从不为负');
 }
 
+// ===== 14. v2.8 滑点建模 =====
+{
+  const panel = makePanel(10, 200);
+  const common = { warmup: 60, windowBars: 70, initial: 1000000 };
+  const noSlip = AP.autoPilotBacktest('momentum', panel, Object.assign({}, common, { slippage: 0 }));
+  const withSlip = AP.autoPilotBacktest('momentum', panel, Object.assign({}, common, { slippage: 0.005 }));
+
+  ok(noSlip.ok && withSlip.ok, '滑点开/关回测均可运行');
+  ok(withSlip.stats.finalNav < noSlip.stats.finalNav,
+    '滑点 0.5% 时最终净值低于无滑点（' + withSlip.stats.finalNav.toFixed(4) + ' < ' + noSlip.stats.finalNav.toFixed(4) + '）');
+  ok(withSlip.stats.slippageCost > 0, '滑点成本累计 > 0：' + withSlip.stats.slippageCost);
+  ok(noSlip.stats.slippageCost === 0, '无滑点时成本为 0');
+  // 滑点不影响已生成的订单序列（决策与订单规划独立于成交价）
+  ok(withSlip.stats.rebalances === noSlip.stats.rebalances,
+    '滑点不改变调仓决策次数（' + withSlip.stats.rebalances + '）');
+}
+
+// ===== 15. v2.8 基准超额收益 =====
+{
+  const panel = makePanel(10, 200);
+  // 基准指数：与 panel 同日历、先缓涨后走平的合成指数
+  const benchKlines = [];
+  let p = 3000;
+  for (let i = 0; i < 200; i++) {
+    const d = '2026-' + String(Math.floor(i / 28) + 1).padStart(2, '0') + '-' + String((i % 28) + 1).padStart(2, '0');
+    p *= i < 120 ? 1.002 : 1.0;
+    benchKlines.push({ date: d, close: Number(p.toFixed(2)) });
+  }
+  const r = AP.autoPilotBacktest('momentum', panel, {
+    warmup: 60, windowBars: 70, initial: 1000000, benchKlines, benchName: '上证指数'
+  });
+  ok(r.ok, '带基准回测可运行', r.reason);
+  ok(r.benchName === '上证指数', '返回基准名称');
+  ok(r.stats.benchTotalReturn != null, '基准收益已计算：' + r.stats.benchTotalReturn + '%');
+  ok(r.stats.benchPoints > 0, '曲线含 ' + r.stats.benchPoints + ' 个基准对齐点');
+  ok(r.curve.some(c => c.benchNav != null), 'curve 点带 benchNav 字段');
+  const near2 = (a, b) => Math.abs(a - b) <= 0.01;
+  ok(near2(r.stats.totalReturn - r.stats.benchTotalReturn, r.stats.excessReturn),
+    '超额 = 总收益 - 基准收益（' + r.stats.excessReturn + '%）');
+  // 无基准时不应输出基准指标
+  const r2 = AP.autoPilotBacktest('momentum', panel, { warmup: 60, windowBars: 70 });
+  ok(r2.stats.benchTotalReturn == null && r2.stats.excessReturn == null && r2.benchName === '',
+    '无基准时不输出基准指标');
+  // 非法基准数据（空数组/缺字段）不应让回测失败
+  const r3 = AP.autoPilotBacktest('momentum', panel, { warmup: 60, windowBars: 70, benchKlines: [{ foo: 1 }, null] });
+  ok(r3.ok && r3.stats.benchTotalReturn == null, '非法基准数据被安全忽略');
+}
+
 console.log(`\n${pass} 通过, ${fail} 失败`);
 process.exit(fail ? 1 : 0);

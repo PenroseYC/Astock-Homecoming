@@ -915,6 +915,14 @@
     const maxSectorWeight = Number(o.maxSectorWeight) || 0;
     const stopLoss = Number(o.stopLoss) || 0;      // 负数，如 -0.15；0 = 不启用
     const takeProfit = Number(o.takeProfit) || 0;  // 正数，如 0.30；0 = 不启用
+    // v2.8：滑点建模（单边冲击成本，0~5%）与指数基准（超额收益对比）
+    const slippage = Math.min(0.05, Math.max(0, Number(o.slippage) || 0));
+    const benchMap = {};
+    for (const b of (Array.isArray(o.benchKlines) ? o.benchKlines : [])) {
+      const d = String((b && b.date) || '');
+      const c = Number(b && b.close);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d) && c > 0) benchMap[d] = c;
+    }
 
     // ---- 交易日历：所有标的日期并集 ----
     const dateSet = new Set();
@@ -946,6 +954,12 @@
     if (endT - startT < 5) {
       return { ok: false, reason: '回测区间过短', curve: [], stats: {} };
     }
+    // v2.8 基准锚点：回测起点之前（含起点前一日）最近的一个基准收盘，基准净值归一 1.0000
+    let benchAnchor = 0;
+    for (const d of Object.keys(benchMap).sort()) {
+      if (d <= calendar[startT]) benchAnchor = benchMap[d];
+      else break;
+    }
 
     // ---- 账户状态 ----
     let cash = initial;
@@ -962,6 +976,7 @@
     let stopCount = 0, takeCount = 0;
     let pending = [];                     // 待执行订单（在 t+1 开盘成交）
     let fees = 0, buyCount = 0, sellCount = 0, realized = 0, wins = 0;
+    let slippageCost = 0;                 // v2.8：累计滑点成本（按无滑点成交额估算）
     let turnoverSum = 0, turnoverMax = 0;
     let lastRebalanceT = -Infinity;
 
@@ -971,14 +986,17 @@
       const date = calendar[t];
 
       // ---- 1) 开盘执行昨日决策的订单（在第 t 日开盘价成交）----
+      // v2.8：成交价应用滑点——买入按开盘价上浮、卖出下浮（模拟冲击成本）。
       if (pending.length) {
         for (const ord of pending) {
           if (ord.execT !== t) continue;
           const ds = datesByCode[ord.code] || [];
           const bi = upperBoundIndex(ds, date);
           const bar = (bi >= 0 && ds[bi] === date) ? barsByCode[ord.code][bi] : null;
-          const px = Number(bar && bar.open);
-          if (!isFinite(px) || px <= 0) continue;
+          const rawPx = Number(bar && bar.open);
+          if (!isFinite(rawPx) || rawPx <= 0) continue;
+          const px = ord.side === 'sell' ? rawPx * (1 - slippage) : rawPx * (1 + slippage);
+          if (slippage > 0) slippageCost += ord.qty * rawPx * slippage;
           if (ord.side === 'sell') {
             let remain = ord.qty;
             const idxs = lots
@@ -1032,9 +1050,13 @@
       let posValue = 0;
       for (const c of Object.keys(posQty)) posValue += posQty[c] * (Number(lastPrice[c]) || 0);
       const nav = cash + posValue;
+      // v2.8：基准净值（以回测起点前最近一个基准收盘为锚，归一为 1.0000）
+      const benchNavPt = (benchAnchor > 0 && benchMap[date])
+        ? r4(benchMap[date] / benchAnchor) : null;
       curve.push({
         idx: t, date,
         nav: r4(nav / initial),
+        benchNav: benchNavPt,
         value: r2(nav),
         cash: r2(cash),
         exposure: r4(nav > 0 ? posValue / nav : 0)
@@ -1159,6 +1181,14 @@
     const rm = mean(rets), rsd = stdev(rets);
     const sharpe = (rm != null && rsd && rsd > EPS) ? rm / rsd * Math.sqrt(TRADING_DAYS) : null;
     const avgExposure = curve.reduce((s, c) => s + c.exposure, 0) / curve.length;
+
+    // v2.8 基准超额：以最后一个有基准点的日期对齐——基准收益 = 末点基准净值 - 1，
+    // 超额 = 军师总收益 - 基准收益（同一时间窗，可直接相减）。
+    let benchTotalReturn = null;
+    for (let i = curve.length - 1; i >= 0; i--) {
+      if (curve[i].benchNav != null) { benchTotalReturn = curve[i].benchNav - 1; break; }
+    }
+    const excessReturn = benchTotalReturn == null ? null : totalReturn - benchTotalReturn;
     const trades = buyCount + sellCount;
 
     return {
@@ -1191,8 +1221,14 @@
         costRatio: r4(fees / initial * 100),
         protectiveSells: stopCount + takeCount,
         stopLossCount: stopCount,
-        takeProfitCount: takeCount
-      }
+        takeProfitCount: takeCount,
+        // v2.8：基准对比与滑点成本
+        benchTotalReturn: benchTotalReturn == null ? null : r4(benchTotalReturn * 100),
+        excessReturn: excessReturn == null ? null : r4(excessReturn * 100),
+        slippageCost: r2(slippageCost),
+        benchPoints: curve.filter(c => c.benchNav != null).length
+      },
+      benchName: benchAnchor > 0 ? String(o.benchName || '') : ''
     };
   }
 

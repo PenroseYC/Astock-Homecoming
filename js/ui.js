@@ -162,6 +162,35 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => el.classList.remove('show'), 3000);
   }
+
+  // v2.8 登录奖励弹窗：+声望 / 补发天数 / 连续登录天数 / 距休整进度
+  function showLoginGift(gift, state) {
+    const mask = document.getElementById('login-modal');
+    const body = document.getElementById('login-body');
+    if (!mask || !body || !gift || !gift.ok) return;
+    const streak = gift.streak || 1;
+    const rest = state ? restDaysText(state) : '';
+    body.innerHTML = `
+      <div style="text-align:center;padding:6px 0 2px">
+        <div style="font-size:34px;line-height:1">🎁</div>
+        <div style="font-size:22px;font-weight:900;color:var(--gold,#e8b34b);margin:6px 0">声望 +${gift.amount}</div>
+        <div class="muted" style="font-size:12px">${gift.days > 1 ? '漏登补发 ' + (gift.days - 1) + ' 天（上限 30 天）· ' : ''}连续登录 <b>${streak}</b> 天${streak >= 3 ? ' 🔥' : ''}</div>
+        ${rest ? `<div class="muted" style="font-size:12px;margin-top:4px">🌙 ${rest}</div>` : ''}
+      </div>`;
+    mask.classList.remove('hidden');
+  }
+  function closeLoginGift() {
+    const mask = document.getElementById('login-modal');
+    if (mask) mask.classList.add('hidden');
+  }
+
+  // v2.8 距离下一次 14 日季度休整的进度文案
+  function restDaysText(state) {
+    const total = Number(state && state.totalSettledDays) || 0;
+    const mod = total % 14;
+    if (total > 0 && mod === 0) return '今日季度休整：全员血量已回满';
+    return '距季度休整还剩 ' + (14 - mod) + ' 天（结算满 14 日全员回满血）';
+  }
   function setError(msg) {
     lastError = msg || '';
     const el = document.getElementById('conn-error');
@@ -1978,6 +2007,8 @@
     templates: [],        // 选中的模板 id 列表（多选对比）
     bars: 250,            // 回测区间（交易日）
     universe: 30,         // 候选池大小
+    bench: '',            // v2.8 基准指数键（sse/star/hs300/gem/zz1000，空=不对比）
+    slippage: 0,          // v2.8 滑点（单边冲击成本，0~0.02）
     loading: false,
     progress: { done: 0, total: 0, stage: '' },
     results: [],          // [{templateId, ok, stats, curve, ...}]
@@ -1998,19 +2029,33 @@
     apBtReset();
   }
 
-  // 净值曲线 SVG（首尾标注、回撤阴影）
+  // 净值曲线 SVG（首尾标注、回撤阴影）；有基准数据时叠加灰色虚线基准线
   function apCurveSVG(curve, opts) {
     const o = opts || {};
     const w = o.width || 420, h = o.height || 120, pad = 6;
     if (!curve || curve.length < 2) return '';
     const navs = curve.map(c => c.nav);
+    const benchPts = curve.map(c => c.benchNav).filter(v => v != null);
     let lo = Math.min.apply(null, navs), hi = Math.max.apply(null, navs);
+    if (benchPts.length > 1) {
+      lo = Math.min(lo, Math.min.apply(null, benchPts));
+      hi = Math.max(hi, Math.max.apply(null, benchPts));
+    }
     if (!(hi > lo)) { hi = lo + 0.01; lo = lo - 0.01; }
     const span = hi - lo;
     const x = i => pad + (w - pad * 2) * (i / (navs.length - 1));
     const y = v => h - pad - (h - pad * 2) * ((v - lo) / span);
     let d = '';
     for (let i = 0; i < navs.length; i++) d += (i ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(navs[i]).toFixed(1);
+    let bd = '';
+    if (benchPts.length > 1) {
+      let bi = 0;
+      for (let i = 0; i < curve.length; i++) {
+        if (curve[i].benchNav == null) continue;
+        bd += (bi ? 'L' : 'M') + x(i).toFixed(1) + ' ' + y(curve[i].benchNav).toFixed(1);
+        bi++;
+      }
+    }
     const last = navs[navs.length - 1];
     const up = last >= 1;
     const color = up ? '#d94a3d' : '#2fa86a';
@@ -2018,6 +2063,7 @@
     return `<svg class="ap-curve" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none">
       <line x1="${pad}" y1="${baseY}" x2="${w - pad}" y2="${baseY}"
         stroke="#8a6b4a" stroke-width="1" stroke-dasharray="3 3" opacity=".6"></line>
+      ${bd ? `<path d="${bd}" fill="none" stroke="#8a6b4a" stroke-width="1.5" stroke-dasharray="4 3" opacity=".85"></path>` : ''}
       <path d="${d}" fill="none" stroke="${color}" stroke-width="2" stroke-linejoin="round"></path>
     </svg>`;
   }
@@ -2044,6 +2090,10 @@
         ${row('区间', r => `${esc(r.startDate)} ~ ${esc(r.endDate)}`)}
         ${row('交易日', r => r.days + ' 天')}
         ${row('总收益', r => `<b class="${r.stats.totalReturn >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.totalReturn >= 0 ? '+' : ''}${r.stats.totalReturn.toFixed(2)}%</b>`)}
+        ${apBtState.bench ? row('基准收益', r => r.stats.benchTotalReturn == null ? '—'
+          : `<span class="${r.stats.benchTotalReturn >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.benchTotalReturn >= 0 ? '+' : ''}${r.stats.benchTotalReturn.toFixed(2)}%</span>`) : ''}
+        ${apBtState.bench ? row('超额收益', r => r.stats.excessReturn == null ? '—'
+          : `<b class="${r.stats.excessReturn >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.excessReturn >= 0 ? '+' : ''}${r.stats.excessReturn.toFixed(2)}%</b>`) : ''}
         ${row('年化', r => r.stats.annualized == null ? '—' : `${r.stats.annualized >= 0 ? '+' : ''}${r.stats.annualized.toFixed(2)}%`)}
         ${row('最大回撤', r => `<span class="pnl-down">${r.stats.maxDrawdown.toFixed(2)}%</span>`)}
         ${row('夏普', r => r.stats.sharpe == null ? '—' : r.stats.sharpe.toFixed(2))}
@@ -2055,6 +2105,7 @@
         ${row('强制离场', r => r.stats.protectiveSells
           ? `🛑 止损 ${r.stats.stopLossCount} 次 / 🎯 止盈 ${r.stats.takeProfitCount} 次` : '—')}
         ${row('累计费用', r => `${money(r.stats.fees)}（占本金 ${r.stats.costRatio.toFixed(2)}%）`)}
+        ${apBtState.slippage > 0 ? row('滑点成本', r => `${money(r.stats.slippageCost)}（${(apBtState.slippage * 100).toFixed(1)}% 单边）`) : ''}
         ${row('已实现盈亏', r => `<span class="${r.stats.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.realized >= 0 ? '+' : ''}${money(r.stats.realized)}</span>`)}
       </tbody></table></div>`;
     const charts = cols.filter(r => r.ok).map(r => {
@@ -2067,7 +2118,7 @@
       </div>`;
     }).join('');
     return table + `<div class="ap-bt-charts">${charts}</div>
-      <div class="ap-diag">说明：回测为历史模拟，不含滑点与成交量约束；样本内表现不代表未来收益。降级标记表示该模板的首选因子（基本面）无数据，已用技术因子替代。</div>`;
+      <div class="ap-diag">说明：回测为历史模拟，${apBtState.slippage > 0 ? `已按 ${(apBtState.slippage * 100).toFixed(1)}% 单边滑点建模` : '不含滑点与成交量约束'}${apBtState.bench ? '；灰色虚线为基准指数净值' : ''}；样本内表现不代表未来收益。降级标记表示该模板的首选因子（基本面）无数据，已用技术因子替代。</div>`;
   }
 
   function renderApBacktest() {
@@ -2084,6 +2135,11 @@
       `<option value="${n}" ${apBtState.bars === n ? 'selected' : ''}>${n} 个交易日</option>`).join('');
     const uniOpts = [15, 30, 45, 60].map(n =>
       `<option value="${n}" ${apBtState.universe === n ? 'selected' : ''}>${n} 只</option>`).join('');
+    const BENCHES = [['', '不对比'], ['sse', '上证指数'], ['hs300', '沪深300'], ['star', '科创50'], ['gem', '创业板指'], ['zz1000', '中证1000']];
+    const benchOpts = BENCHES.map(b =>
+      `<option value="${b[0]}" ${apBtState.bench === b[0] ? 'selected' : ''}>${b[1]}</option>`).join('');
+    const slipOpts = [[0, '无'], [0.001, '0.1%'], [0.002, '0.2%'], [0.005, '0.5%']].map(s =>
+      `<option value="${s[0]}" ${Math.abs(apBtState.slippage - s[0]) < 1e-9 ? 'selected' : ''}>${s[1]}</option>`).join('');
     box.innerHTML = `
       <div class="ap-desc">回测按真实交易日推进：第 t 日收盘后做决策，第 t+1 日开盘成交；当日买入次日才可卖（T+1）。
       佣金万 2.5（最低 5 元）、卖出印花税 0.05% 全部计入。</div>
@@ -2093,6 +2149,13 @@
         <span style="font-size:12px;font-weight:900">候选池</span>
         <select id="ap-bt-universe">${uniOpts}</select>
         <span class="muted" style="font-size:11px">最多同时对比 3 个军师</span>
+      </div>
+      <div class="ap-row" style="margin-top:6px;gap:10px">
+        <span style="font-size:12px;font-weight:900">对比基准</span>
+        <select id="ap-bt-bench">${benchOpts}</select>
+        <span style="font-size:12px;font-weight:900">滑点</span>
+        <select id="ap-bt-slip">${slipOpts}</select>
+        <span class="muted" style="font-size:11px">基准用于计算超额收益并叠加到曲线</span>
       </div>
       <div class="ap-templates" style="margin-top:8px">${tplBtns}</div>
       ${apBtResultsHTML()}`;
@@ -2114,6 +2177,16 @@
         apBtState.panel = null;   // 换池子要重拉
         apBtReset(); renderApBacktest();
       });
+    }
+    const benchSel = document.getElementById('ap-bt-bench');
+    if (benchSel && !benchSel._bound) {
+      benchSel._bound = true;
+      benchSel.addEventListener('change', e => { apBtState.bench = e.target.value; apBtReset(); renderApBacktest(); });
+    }
+    const slipSel = document.getElementById('ap-bt-slip');
+    if (slipSel && !slipSel._bound) {
+      slipSel._bound = true;
+      slipSel.addEventListener('change', e => { apBtState.slippage = Number(e.target.value); apBtReset(); renderApBacktest(); });
     }
   }
 
@@ -2160,6 +2233,17 @@
         const q = state.snapshot && state.snapshot.stocks[c];
         if (q && q.amount > 0) amounts[c] = q.amount;
       }
+      // v2.8：基准指数日 K（可选）——实时走 /api/history?code=sse 等（服务端 INDEX_SECIDS 直查）
+      const BENCH_NAMES = { sse: '上证指数', hs300: '沪深300', star: '科创50', gem: '创业板指', zz1000: '中证1000' };
+      let benchKlines = null;
+      if (apBtState.bench) {
+        try {
+          benchKlines = M.getMode() === 'demo'
+            ? M.demoKlines(apBtState.bench, apBtState.bars)
+            : await M.fetchKlines(apBtState.bench, apBtState.bars);
+        } catch (e) { benchKlines = null; }
+        if (!benchKlines || benchKlines.length < 10) benchKlines = null;
+      }
       const results = [];
       for (const tid of apBtState.templates) {
         apBtState.progress = { done: 0, total: 1, stage: '回测 ' + tid };
@@ -2174,7 +2258,10 @@
           minAvgAmount: 0,
           maxSectorWeight: 0.4,
           warmup: 130,
-          windowBars: 130
+          windowBars: 130,
+          benchKlines: benchKlines || undefined,
+          benchName: benchKlines ? (BENCH_NAMES[apBtState.bench] || apBtState.bench) : undefined,
+          slippage: apBtState.slippage
         });
         results.push(Object.assign({ templateId: tid }, r));
       }
@@ -2365,6 +2452,7 @@
       <div class="stat-box"><small>总战斗力（组合净值）</small><b>${nav(m.accountNav)}</b></div>
       <div class="stat-box"><small>❤️ 队员血量</small><b>${m.hp == null ? C.memberMaxHp : m.hp} / ${C.memberMaxHp}</b></div>
       <div class="stat-box"><small>可用现金</small><b>${money(m.cash)}</b></div>
+      <div class="stat-box"><small>🌙 距季度休整</small><b>${restDaysText(state)}</b></div>
     </div>
     <div class="stance-bar"><span>🎯 战斗姿态</span>${D.STANCES.map(st =>
       `<button class="stance-btn ${(m.stance || 'balanced') === st.id ? 'active' : ''}"
@@ -3168,6 +3256,10 @@
         document.getElementById('recruit-modal').classList.add('hidden');
         return;
       }
+      if (act === 'login-close') {
+        closeLoginGift();
+        return;
+      }
       if (act === 'do-recruit') {
         const name = document.getElementById('recruit-name').value;
         const cls = document.getElementById('recruit-class').value;
@@ -3545,5 +3637,6 @@
     return loadNews(newsKind, newsKeyword, null, false);
   }
 
-  root.GameUI = { init, render, toast, setError, setHealth, loadNews, refreshNews, avatarSVG, bossSVG, codexHTML, QUIPS_EXPORT };
+  root.GameUI = { init, render, toast, setError, setHealth, loadNews, refreshNews, avatarSVG, bossSVG, codexHTML, QUIPS_EXPORT,
+    showLoginGift, restDaysText };
 })(typeof self !== 'undefined' ? self : this);
