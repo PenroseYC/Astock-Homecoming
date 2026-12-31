@@ -44,6 +44,8 @@
   const lastAuthoredHTML = new Map();
   function captureScrolls(el) {
     const out = [];
+    // 容器自身也可滚动（内部重写不会自动保留其 scrollTop，必须显式恢复）
+    if (el.clientHeight > 0 && el.scrollHeight > el.clientHeight + 2) out.push([-1, el.scrollTop, el.scrollLeft]);
     const all = el.querySelectorAll('*');
     for (let i = 0; i < all.length; i++) {
       const n = all[i];
@@ -55,7 +57,12 @@
     if (!map || !map.length) return;
     const all = el.querySelectorAll('*');
     for (let k = 0; k < map.length; k++) {
-      const n = all[map[k][0]];
+      const idx = map[k][0];
+      if (idx === -1) {
+        try { el.scrollTop = map[k][1]; el.scrollLeft = map[k][2]; } catch (e) { /* ignore */ }
+        continue;
+      }
+      const n = all[idx];
       if (n && n.clientHeight > 0 && n.scrollHeight > n.clientHeight + 2) {
         try { n.scrollTop = map[k][1]; n.scrollLeft = map[k][2]; } catch (e) { /* ignore */ }
       }
