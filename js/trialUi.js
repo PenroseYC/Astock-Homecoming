@@ -47,7 +47,7 @@
     };
   }
 
-  function isOpen() { return !!$('#trial-modal'); }
+  function isOpen() { return !!$('trial-modal'); }
 
   // ===== 开/关 =====
   function open() {
@@ -72,7 +72,7 @@
   function close() {
     stopTick();
     battle = null;
-    const m = $('#trial-modal');
+    const m = $('trial-modal');
     if (m) m.remove();
     const state = ctx.getState();
     if (state && state.trial) Trial.settleOffline(state, Date.now());
@@ -134,11 +134,12 @@
           ${tab === 'battle' ? battleFootHTML(state) : ''}
         </div>
       </div>`;
-    const old = $('#trial-modal');
+    const old = $('trial-modal');
     if (old) old.remove();
-    document.body.appendChild(wrap.firstElementChild);
+    const modalEl = wrap.firstElementChild;
+    document.body.appendChild(modalEl);
 
-    bindPanelEvents();
+    bindPanelEvents(modalEl);
     cacheNodes();
     if (tab === 'battle' && battle && !battle.done) startTick();
     // 恢复：面板重开时若上次战斗未结束则重建（存档节流下不保留中间态，直接重开一场）
@@ -380,8 +381,9 @@
   }
 
   // ===== 事件绑定（面板级委托，data-trial 前缀）=====
-  function bindPanelEvents() {
-    const modal = $('#trial-modal');
+  // 事件委托：直接挂在刚挂载的面板节点上（不按 id 二次查找，避免查找失败导致面板「点不动」）
+  function bindPanelEvents(modalEl) {
+    const modal = modalEl || $('trial-modal');
     if (!modal) return;
     modal.addEventListener('click', ev => {
       const el = ev.target.closest('[data-trial]');
