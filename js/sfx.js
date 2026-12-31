@@ -58,7 +58,13 @@
     victory() { [523, 659, 784, 1047, 1319].forEach((f, i) => tone(f, 0.35, 'triangle', 0.12, i * 0.1)); },
     defeat() { [392, 330, 262, 196, 131].forEach((f, i) => tone(f, 0.4, 'sine', 0.10, i * 0.15)); },
     click() { tone(660, 0.06, 'square', 0.05); },
-    error() { tone(200, 0.15, 'square', 0.08); tone(150, 0.2, 'square', 0.08, 0.1); }
+    error() { tone(200, 0.15, 'square', 0.08); tone(150, 0.2, 'square', 0.08, 0.1); },
+    // ===== 历练系统（PLAN_Trial.md §6.1）=====
+    trialHit() { noise(0.05, 0.10, 0, 2400); tone(880, 0.04, 'triangle', 0.05); },                        // 短促木鱼
+    trialKill() { tone(660, 0.08, 'square', 0.07); tone(990, 0.12, 'triangle', 0.08, 0.06); },
+    equipDrop() { [784, 988, 1175].forEach((f, i) => tone(f, 0.12, 'triangle', 0.08, i * 0.06)); },
+    floorClear() { [523, 659, 784].forEach((f, i) => tone(f, 0.2, 'triangle', 0.10, i * 0.08)); },
+    trialBoss() { tone(110, 0.5, 'sawtooth', 0.12); noise(0.4, 0.18, 0, 300); tone(82, 0.6, 'square', 0.08, 0.25); }
   };
 
   return {

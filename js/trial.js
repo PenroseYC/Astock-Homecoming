@@ -649,6 +649,7 @@
     const out = { win: false, firstClear: false, xp: 0, coins: 0, drops: [], trialCoin: 0, blueprints: 0, stones: 0, levelUps: [], achievements: [] };
     if (!result.win) {
       trial.streakRun = 0;
+      trial.autoBreak = false; // §5.2 败：若处于自动连破 → 关闭连破，UI 退回 farmFloor 挂机并弹卡关提示
       return out;
     }
     trial.stats.wins = (trial.stats.wins || 0) + 1;

@@ -34,7 +34,6 @@
   let tab = 'battle';       // 当前页签
   let floorCursor = 1;      // 选层器光标（≤ bestFloor+1）
   let lastOffline = null;   // 待展示的离线战报
-  let autoBreakChains = 0;  // 本轮连破层数（成就/展示用）
 
   const $ = id => document.getElementById(id);
 
@@ -57,7 +56,10 @@
     // 离线结算（boot/打开面板/回前台/极速挂机前统一走这里）
     const off = Trial.settleOffline(state, Date.now());
     if (off && !off.silent) lastOffline = off;
-    floorCursor = Math.min((state.trial.bestFloor || 0) + 1, D.TRIAL_CFG.maxFloor);
+    // 光标默认落在当前模式的自然目标：连破开 → bestFloor+1；关 → 挂机层
+    floorCursor = state.trial.autoBreak
+      ? Math.min((state.trial.bestFloor || 0) + 1, D.TRIAL_CFG.maxFloor)
+      : (Trial.farmFloorOf(state.trial.bestFloor) || 1);
     renderPanel();
     // 离线战报（轻弹窗）
     if (lastOffline) {
@@ -92,7 +94,6 @@
     const state = ctx.getState();
     if (!state || !state.trial) return;
     const t = state.trial;
-    const stopTickFirst = battle && !battle.done;
     stopTick();
 
     const best = t.bestFloor || 0;
@@ -141,9 +142,12 @@
 
     bindPanelEvents(modalEl);
     cacheNodes();
-    if (tab === 'battle' && battle && !battle.done) startTick();
-    // 恢复：面板重开时若上次战斗未结束则重建（存档节流下不保留中间态，直接重开一场）
-    if (stopTickFirst && battle && battle.done) battle = null;
+    // 战斗中重绘（切页签回来 / 改速度 / 切模式）：舞台按当前血量与状态行回填，避免闪回 100%；
+    // 已结束但还没推进的战斗（停留拍）直接推进，避免「胜利」态卡住
+    if (tab === 'battle' && battle) {
+      if (battle.done) advanceBattle();
+      else { startTick(); updateBars(); refreshStatus(); }
+    }
   }
 
   // ===== 页签：战斗 =====
@@ -166,6 +170,8 @@
       </div>
       <div class="trial-actions">
         <button class="btn btn-primary" data-trial="start">⚔️ 挑战第 ${fdef.floor} 层</button>
+        <span class="trial-speeds" title="加速 ×1/×2/×3 免费：只缩节拍，不改回合结果">${[1, 2, 3].map(n =>
+          `<button class="btn btn-mini trial-speed ${(state.trial.speed || 1) === n ? 'active' : ''}" data-trial="speed" data-speed="${n}">×${n}</button>`).join('')}</span>
         <button class="btn btn-small" data-trial="speedup" ${(state.trial.bestFloor || 0) < D.SPEEDUP_CFG.minFloor || (state.trial.daily.speedup || 0) <= 0 ? 'disabled' : ''}>
           ⚡ 极速挂机（剩 ${state.trial.daily.speedup || 0}）</button>
         <button class="btn btn-small" data-trial="farm-toggle">${state.trial.autoBreak ? '🔄 自动连破：开' : '⏸ 自动连破：关'}</button>
@@ -416,10 +422,24 @@
         renderPanel();
         return;
       }
-      case 'farm-toggle':
+      case 'farm-toggle': {
+        // 模式开关（§5.2）：开 → 冲 bestFloor+1；关 → 挂机层。进行中的战斗打完再按新模式决定下一场
         t.autoBreak = !t.autoBreak;
+        floorCursor = t.autoBreak
+          ? Math.min((t.bestFloor || 0) + 1, D.TRIAL_CFG.maxFloor)
+          : (Trial.farmFloorOf(t.bestFloor) || 1);
         ctx.onChange(); renderPanel();
         return;
+      }
+      case 'speed': {
+        // 加速 ×1/×2/×3 免费（§5.2）：只缩 UI 节拍，不改回合结果；renderPanel 内按新节拍重启 tick
+        const n = +el.getAttribute('data-speed');
+        if (n !== 1 && n !== 2 && n !== 3) return;
+        if (t.speed === n) return;
+        t.speed = n;
+        ctx.sfx('click'); ctx.onChange(); renderPanel();
+        return;
+      }
       case 'speedup': {
         const r = Trial.runSpeedup(state);
         ctx.toast(r.msg || (r.ok ? '⚡ 极速挂机完成' : '无法极速挂机'));
@@ -432,7 +452,11 @@
         const idx = +el.getAttribute('data-idx');
         if (!battle || battle.done) return;
         const r = Trial.castUlt(battle, idx);
-        if (!r.ok) ctx.toast(r.msg);
+        if (!r.ok) { ctx.toast(r.msg); return; }
+        // 手点大招：演出 + 血条即时回填；若大招直接终结战斗则当场入账（下一拍推进）
+        playEvents(r.events);
+        updateBars();
+        if (battle.done) settleNow(state);
         return;
       }
       case 'wear': {
@@ -539,6 +563,8 @@
   }
 
   // ===== 战斗驱动 =====
+  // 循环规则（PLAN §5.2 模式开关）：自动连破=胜则打 bestFloor+1，败则关连破、退回 farmFloor；
+  // 挂机=在 farmFloor 无限循环刷层。手动选的「非自然目标」层打一场即停（准备就绪）。
   function startBattle() {
     const state = ctx.getState();
     const t = state.trial;
@@ -547,9 +573,16 @@
     const floor = fightFloor(state);
     stopTick();
     battle = Trial.createBattle(members, floor, { bag: t.bag, seed: null });
-    autoBreakChains = 0;
+    battle.t0 = Date.now();
+    if (battle.type === 'boss') ctx.sfx('trialBoss');
     cacheNodes();
+    refreshStatus();
     startTick();
+  }
+  function tickMs() {
+    // 加速 ×1/×2/×3：只缩节拍，回合逻辑不变（§5.2）
+    const sp = (ctx.getState().trial.speed || 1);
+    return Math.max(80, Math.round(D.TRIAL_CFG.tickMs / sp));
   }
   function startTick() {
     if (!battle || battle.done) return;
@@ -559,77 +592,111 @@
         console.error('[TrialUI tick]', e);
         stopTick();
       }
-    }, D.TRIAL_CFG.tickMs);
+    }, tickMs());
   }
   function stopTick() {
     if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
   }
   function tickOnce() {
-    if (!battle || battle.done) { stopTick(); return; }
+    if (!battle) { stopTick(); return; }
     const state = ctx.getState();
+    if (battle.done) {
+      // 结束后停留一拍（击杀灰化淡出 / 「胜利」文案可见），下一拍再推进；手点大招终结的那一拍先补入账
+      if (!battle.result) { settleNow(state); return; }
+      advanceBattle();
+      return;
+    }
     const events = Trial.stepBattle(battle);
     playEvents(events);
     updateBars();
+    if (battle.done) { settleNow(state); return; }
+    refreshStatus();
     // 战斗中每 30s 节流落盘
     const now = Date.now();
     if (now - lastSave > D.TRIAL_CFG.battleSaveMs) { lastSave = now; ctx.onChange(); }
-    if (battle.done) finishBattle();
   }
-  function finishBattle() {
+  // 结束即入账落盘（切页/关面板也不丢结算）
+  function settleNow(state) {
+    if (!battle || battle.result) return;
+    battle.result = Trial.settleBattle(state, battle.floor,
+      { win: battle.win, timeSec: battle.round, rounds: battle.round, dps: battle.round ? Math.round(battle.totalDmg / battle.round) : 0 },
+      { bag: state.trial.bag });
+    ctx.onChange();
+  }
+  // 状态行（§3.2 底栏「状态：挂机中 · 第 N 层 00:12」）：只改缓存节点 textContent（§6.2 不整页重绘）
+  function refreshStatus() {
+    const st = $('trial-status');
+    if (!st) return;
+    if (!battle) { st.textContent = '准备就绪'; return; }
+    const t = ctx.getState().trial;
+    const best = t.bestFloor || 0;
+    const isPush = !!t.autoBreak && battle.floor === best + 1 && battle.floor <= D.TRIAL_CFG.maxFloor;
+    const isFarm = battle.floor === (Trial.farmFloorOf(best) || 1);
+    const label = isPush ? '连破 ×' + ((t.streakRun || 0) + 1) + ' · 第 ' : isFarm ? '挂机中 · 第 ' : '战斗中 · 第 ';
+    const sec = Math.max(0, Math.round((Date.now() - (battle.t0 || Date.now())) / 1000));
+    const clock = String(Math.floor(sec / 60)).padStart(2, '0') + ':' + String(sec % 60).padStart(2, '0');
+    st.textContent = '⚔️ ' + label + battle.floor + ' 层 ' + clock;
+  }
+  // 下一场：同步重绘舞台（同一任务内不重绘出「准备就绪」的闪帧）
+  function nextBattle(floor) {
+    battle = null;
+    floorCursor = floor;
+    ctx.onChange();
+    renderPanel();
+    startBattle();
+  }
+  // 推进：结算已由 settleNow 入账，这里只做反馈（toast / 音效）与下一场决策
+  function advanceBattle() {
     stopTick();
+    if (!battle || !battle.done) return;
     const state = ctx.getState();
     const t = state.trial;
     const floor = battle.floor;
-    const res = Trial.settleBattle(state, floor, { win: battle.win, timeSec: battle.round, rounds: battle.round, dps: battle.round ? Math.round(battle.totalDmg / battle.round) : 0 }, { bag: t.bag });
-    // 更新 avgClearSec EMA 由 settleBattle 内完成
-    if (battle.win) {
-      ctx.sfx(battle.type === 'boss' ? 'victory' : 'trialKill' in {} ? 'victory' : 'victory');
-      if (t.autoBreak && floor === t.bestFloor && floor < D.TRIAL_CFG.maxFloor) {
-        autoBreakChains++;
-        if (autoBreakChains >= 10) Trial.checkAchievements(state);
-        // 自动连破：胜则打下一层
-        battle = null;
-        floorCursor = Math.min(t.bestFloor + 1, D.TRIAL_CFG.maxFloor);
-        ctx.onChange();
-        renderPanel();
-        startBattle();
-        return;
-      }
-    } else {
+    const won = !!battle.win;
+    const type = battle.type;
+    const res = battle.result;
+    // avgClearSec EMA / 首通入账 / streakRun / autoBreak 关闭 / 成就判定 均由 settleBattle 完成
+    const best = t.bestFloor || 0;
+    const frontier = Math.min(best + 1, D.TRIAL_CFG.maxFloor);
+    const farm = Trial.farmFloorOf(best) || 1;
+    const settleIdle = cursor => { battle = null; floorCursor = cursor || floor; renderPanel(); };
+    if (!won) {
+      // 败：无任何扣除；连破已被 settleBattle 关闭 → 退回挂机层挂机（挂机层自己都打不过则停下等强化，避免无限败循环）
       ctx.sfx('error');
-      // 卡关提示：战力差 % + 三条出路
       const rec = Trial.recPower(floor);
       const teamPower = membersOf(state).reduce((s, m) => s + Trial.powerOf(m, t.bag), 0);
       const gap = Math.max(0, Math.round((1 - teamPower / rec) * 100));
       ctx.toast(gap < 5
         ? '就差一点点！试试一键强化 / 分配属性点'
         : '距推荐战力还差 ' + gap + '%：① 一键强化 ② 分配属性点 ③ 去副本升级');
-      battle = null;
-      // 败退回挂机层
-      floorCursor = Math.min(Trial.farmFloorOf(t.bestFloor), D.TRIAL_CFG.maxFloor) || 1;
-      ctx.onChange();
-      renderPanel();
+      if (floor !== farm) nextBattle(farm); else settleIdle(farm);
       return;
     }
-    const summary = '⚔️ 第 ' + floor + ' 层' + (battle.type === 'boss' ? '（首领）' : '') + (res.firstClear ? ' 首通！' : ' 通关！')
+    if (type === 'boss' || type === 'elite') ctx.sfx('victory');
+    else if (res.firstClear) ctx.sfx('floorClear');
+    if (res.drops.length) ctx.sfx('equipDrop');
+    const achNames = (res.achievements || []).map(id => ((D.TRIAL_ACHIEVEMENTS.find(a => a.id === id) || {}).name || id));
+    ctx.toast('⚔️ 第 ' + floor + ' 层' + (type === 'boss' ? '（首领）' : type === 'elite' ? '（层主）' : '') + (res.firstClear ? ' 首通！' : ' 通关！')
       + ' 经验 +' + fmt(res.xp) + ' · 金币 +' + fmt(res.coins)
       + (res.drops.length ? ' · 掉落 ' + res.drops.map(d => Trial.itemName(d)).join('、') : '')
       + (res.trialCoin ? ' · 试炼币 +' + res.trialCoin : '')
       + (res.blueprints ? ' · 图纸 +' + res.blueprints : '')
-      + (res.levelUps.length ? ' · 🎖️ ' + res.levelUps.map(u => u.name + '→Lv.' + u.level).join('、') : '');
-    ctx.toast(summary);
-    battle = null;
-    ctx.onChange();
-    renderPanel();
+      + (res.levelUps.length ? ' · 🎖️ ' + res.levelUps.map(u => u.name + '→Lv.' + u.level).join('、') : '')
+      + (achNames.length ? ' · 🏅 成就解锁：' + achNames.join('、') : ''));
+    // 胜：自动连破且首通 → 立刻打下一层；正在挂机层 → 无限循环刷；其余（手选的旧层）打一场即停
+    if (t.autoBreak && res.firstClear && best < D.TRIAL_CFG.maxFloor) { nextBattle(frontier); return; }
+    if (floor === farm) { nextBattle(farm); return; }
+    settleIdle();
   }
   function playEvents(events) {
     if (!events || !events.length) return;
+    let hitSfx = false;
     for (const ev of events) {
       if (ev.t === 'hit' || ev.t === 'crit') {
         spawnFloat((ev.tSide === 'enemy' ? '#trial-enemy-' : '#trial-ally-') + ev.tIdx,
           '-' + fmt(ev.dmg), ev.t === 'crit' ? 'crit' : 'hit');
         if (ev.t === 'crit') ctx.sfx('crit');
-        else if (Math.random() < 0.25) ctx.sfx('bossHurt');
+        else if (!hitSfx) { hitSfx = true; ctx.sfx('trialHit'); } // 每拍最多一声普攻命中，×3 速不机枪
       } else if (ev.t === 'heal') {
         spawnFloat((ev.tSide === 'enemy' ? '#trial-enemy-' : '#trial-ally-') + ev.tIdx, '+' + fmt(ev.heal), 'heal');
       } else if (ev.t === 'buff' || ev.t === 'shield' || ev.t === 'mark') {
@@ -637,12 +704,12 @@
       } else if (ev.t === 'kill') {
         const el = document.querySelector((ev.tSide === 'enemy' ? '#trial-enemy-' : '#trial-ally-') + ev.tIdx);
         if (el) { el.classList.add('dead'); }
-        ctx.sfx('bossDie');
+        if (ev.tSide === 'enemy') ctx.sfx(battle && battle.type === 'boss' ? 'bossDie' : 'trialKill');
       } else if (ev.t === 'bossUlt') {
         spawnFloat((ev.tSide === 'enemy' ? '#trial-enemy-' : '#trial-ally-') + ev.tIdx, '-' + fmt(ev.dmg) + ' 💥', 'crit');
         ctx.sfx('crit');
       } else if (ev.t === 'end') {
-        const st = $('#trial-status');
+        const st = $('trial-status');
         if (st) st.textContent = ev.win ? '🏆 胜利！' : '☠️ 战败…';
       }
     }

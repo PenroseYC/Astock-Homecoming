@@ -207,30 +207,44 @@ async function main() {
     ok((await evalJson(`!!document.querySelector('[data-act="trade-day-filter"]')`)) === true, '流水交易日筛选下拉（B8）');
     await clickAndWait('#btn-portfolio-close', 400);
 
-    // 13) v4.1 历练系统：打开面板 → 挑战第 1 层 → 切页签 → 关闭（PLAN_Trial §10.3 新增 2 项）
+    // 13) v4.1 历练系统：打开面板 → 挑战第 1 层 → 状态行 → 首通入账 → 自动连破 → 关闭无残留定时器 → 重开切页签 → 关闭
+    //     断言以「持久化结果」为准（localStorage 的 trial.bestFloor，每次结算同步落盘）；推进时舞台会被重绘，DOM 瞬态不可靠
     ok((await evalJson(`!!document.getElementById('btn-trial')`)) === true, '顶栏「⚔️ 历练」入口存在');
     await clickAndWait('#btn-trial', 600);
     ok((await evalJson(`!!document.getElementById('trial-modal') && document.querySelectorAll('.trial-unit.ally').length >= 1`)) === true,
       '历练面板打开且出战队员上舞台');
-    await clickAndWait('[data-trial="start"]', 6500);
-    const trialState = await evalJson(`(() => {
-      const s = window.__battlestock_dbg && window.__battlestock_dbg();
-      const st = s || (window.GameUI && null);
-      return JSON.stringify({
-        modal: !!document.getElementById('trial-modal'),
-        status: (document.getElementById('trial-status') || {}).textContent || '',
-        enemyDead: document.querySelectorAll('.trial-unit.enemy.dead').length,
-        allies: document.querySelectorAll('.trial-unit.ally').length
-      });
-    })()`);
-    ok((await evalJson(`document.querySelectorAll('.trial-unit.enemy.dead').length >= 1 || /胜利|通关|首通/.test((document.getElementById('trial-status')||{}).textContent||'')`)) === true,
-      '历练：第 1 层战斗结束（敌方倒地或状态提示胜利）', trialState);
+    const trialRun = async () => evalJson(`(() => { try {
+        const r = JSON.parse(localStorage.getItem('battlestock_v2_run')); const t = (r && r.trial) || {}; const s = t.stats || {};
+        return { bestFloor: t.bestFloor || 0, wins: s.wins || 0, battles: s.battles || 0, autoBreak: !!t.autoBreak, speed: t.speed || 1 };
+      } catch (e) { return null; } })()`);
+    const trialStatus = async () => evalJson(`(document.getElementById('trial-status')||{}).textContent || ''`);
+    const before = await trialRun();
+    await clickAndWait('[data-trial="start"]', 1300); // 1 拍 = 1s：第一拍后状态行必须已离开「准备就绪」
+    const status1 = await trialStatus();
+    ok(/战斗中|连破|挂机中/.test(status1), '历练：开打后状态行显示战斗中（而非「准备就绪」）', status1);
+    // 第 1 层 Lv1 单人 6 回合可解；结束停留一拍后推进。首通 → bestFloor=1 入账
+    const after = await waitFor(async () => { const s = await trialRun(); return s && s.bestFloor >= 1 ? s : null; }, 45000, '历练第 1 层首通');
+    ok(after.wins >= 1 && after.bestFloor > (before && before.bestFloor || 0),
+      '历练：第 1 层首通已入账（bestFloor=' + after.bestFloor + ' · wins=' + after.wins + '）', JSON.stringify(after));
+    // 自动连破默认开：首通后下一拍自动开打 bestFloor+1，状态行带「连破 ×2」
+    const chained = await waitFor(async () => /连破 ×2/.test(await trialStatus()) ? true : null, 8000, '自动连破进入第 2 层').catch(() => false);
+    ok(chained === true, '历练：自动连破推进到第 2 层', await trialStatus());
+    // 战斗进行中直接关面板：立即 clearInterval（§6.2），之后 battles 计数不再变化
+    await clickAndWait('[data-trial="close"]', 400);
+    ok((await evalJson(`!document.getElementById('trial-modal')`)) === true, '历练：面板关闭即移除');
+    const b1 = (await trialRun()).battles;
+    await pageWait(2500);
+    const b2 = (await trialRun()).battles;
+    ok(b1 === b2, '历练：关闭后无残留战斗定时器（battles ' + b1 + ' → ' + b2 + '）');
+    // 重开 → 切页签 → 关闭
+    await clickAndWait('#btn-trial', 600);
+    ok((await evalJson(`!!document.getElementById('trial-modal')`)) === true, '历练：面板可重开');
     await clickAndWait('[data-trial="tab"][data-tab="equip"]', 400);
     ok((await evalJson(`!!document.querySelector('.trial-bag')`)) === true, '历练：装备页签可切换');
     await clickAndWait('[data-trial="tab"][data-tab="attr"]', 400);
     ok((await evalJson(`/属性点/.test(document.getElementById('trial-body').textContent)`)) === true, '历练：属性页签可切换');
     await clickAndWait('[data-trial="close"]', 400);
-    ok((await evalJson(`!document.getElementById('trial-modal')`)) === true, '历练：面板关闭即移除');
+    ok((await evalJson(`!document.getElementById('trial-modal')`)) === true, '历练：面板再次关闭即移除');
 
     // 14) 全程零 JS 报错
     ok(consoleErrors.length === 0, '全程零 JS 报错', consoleErrors.slice(0, 3).join(' | '));

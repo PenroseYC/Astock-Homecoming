@@ -172,6 +172,27 @@ console.log('\n=== 5. 战斗 ===');
   // 4 打 1 层主胜利
   const r5 = Trial.fightOne(ms, 30, 6, { bag: t.bag });
   ok(r5.win, '标准队通关层主层');
+  // 结算规则（§5.2）：首通 → bestFloor/streakRun/farmFloor 更新，开关不变；败 → 关闭自动连破、计数清零、进度不扣
+  const st5 = {
+    members: [{ id: 'a', name: 'A', classId: 'bull', level: 20, active: true, status: 'active', trial: Trial.emptyMember() }],
+    trial: Trial.emptyState(), runAchievements: []
+  };
+  eq(st5.trial.autoBreak, true, '自动连破默认开');
+  eq(st5.trial.speed, 1, '加速默认 ×1');
+  const win1 = Trial.fightOne(st5.members, 1, 11, { bag: st5.trial.bag });
+  ok(win1.win, 'Lv20 单人可胜第 1 层');
+  const r1 = Trial.settleBattle(st5, 1, win1, { bag: st5.trial.bag });
+  ok(r1.firstClear && st5.trial.bestFloor === 1 && st5.trial.streakRun === 1, '首通：bestFloor=1 · streakRun=1');
+  eq(st5.trial.farmFloor, Trial.farmFloorOf(1), 'farmFloor 随 bestFloor 更新');
+  ok(st5.trial.autoBreak === true, '胜不改变自动连破开关');
+  ok(r1.achievements.includes('trial_first'), '首通第 1 层点亮 trial_first 成就');
+  const lose = Trial.fightOne(st5.members, 150, 12, { bag: st5.trial.bag });
+  ok(!lose.win, 'Lv20 单人打第 150 层必败');
+  const r2 = Trial.settleBattle(st5, 150, lose, { bag: st5.trial.bag });
+  ok(!r2.win && st5.trial.autoBreak === false, '败 → 关闭自动连破（§5.2）');
+  eq(st5.trial.streakRun, 0, '败 → 连破计数清零');
+  eq(st5.trial.bestFloor, 1, '败不扣进度');
+  eq(r2.xp, 0, '败无经验');
 }
 
 // ===== 6. 装备与背包 =====
