@@ -442,6 +442,40 @@
     };
   }
 
+  // ===== 强制离场（止损/止盈）=====
+  /**
+   * 单标的强制离场判定：按持仓成本 vs 现价检查是否触线。
+   * 与调仓周期解耦——触线即离场，不等下一次调仓。
+   *
+   * @param {number} cost      持仓加权成本价
+   * @param {number} price     现价
+   * @param {number} stopLoss  止损线（负数，如 -0.15 = 浮亏 15%；0/缺省 = 不启用）
+   * @param {number} takeProfit 止盈线（正数，如 0.30 = 浮盈 30%；0/缺省 = 不启用）
+   * @returns {{ hit: boolean, type?: 'stopLoss'|'takeProfit', pnlPct, triggerPct?, reason? }}
+   */
+  function protectiveExitCheck(cost, price, stopLoss, takeProfit) {
+    const c = Number(cost), p = Number(price);
+    if (!(c > 0) || !(p > 0)) return { hit: false, pnlPct: null };
+    const pnl = p / c - 1;
+    const sl = Number(stopLoss) || 0;
+    const tp = Number(takeProfit) || 0;
+    if (sl < 0 && pnl <= sl) {
+      return {
+        hit: true, type: 'stopLoss',
+        pnlPct: r4(pnl * 100), triggerPct: r4(sl * 100),
+        reason: '🛑 止损离场：浮亏 ' + (pnl * 100).toFixed(1) + '% 触发止损线 ' + (sl * 100).toFixed(1) + '%'
+      };
+    }
+    if (tp > 0 && pnl >= tp) {
+      return {
+        hit: true, type: 'takeProfit',
+        pnlPct: r4(pnl * 100), triggerPct: r4(tp * 100),
+        reason: '🎯 止盈离场：浮盈 ' + (pnl * 100).toFixed(1) + '% 触发止盈线 ' + (tp * 100).toFixed(1) + '%'
+      };
+    }
+    return { hit: false, pnlPct: r4(pnl * 100) };
+  }
+
   // ===== 调仓规划 =====
   /**
    * 把目标权重换算成整手买卖指令。
@@ -452,6 +486,7 @@
    *   - 单只市值 ≤ nav × maxPosition
    *   - 单边换手率（卖出金额/净值）≤ maxTurnover
    *   - 持仓只数 ≤ maxPositions
+   *   - 强制离场（止损/止盈）优先级最高：不受换手预算约束，但受 T+1 真实规则约束
    *
    * @param {Object} input
    *   holdings      [{ code, qty, sellableQty }]  sellableQty 省略时按 qty 处理
@@ -465,7 +500,10 @@
    *   maxPositions  最多持仓只数
    *   minLotValue   单只最小建仓市值（低于此值不建仓，默认 0）
    *   feeReserve    现金预留比例（默认 0.02，用于覆盖佣金印花税）
-   * @returns {{ orders, sells, buys, turnover, cashBefore, cashAfter, diagnostics }}
+   *   costs         { code: 加权成本价 }（可选，启用止损/止盈时必传）
+   *   stopLoss      止损线（负数或 0=不启用）
+   *   takeProfit    止盈线（正数或 0=不启用）
+   * @returns {{ orders, sells, buys, turnover, cashBefore, cashAfter, diagnostics, protective }}
    */
   function planRebalance(input) {
     const o = input || {};
@@ -483,6 +521,7 @@
     const sells = [];
     const buys = [];
     const orders = [];
+    const protective = {};     // code → protectiveExitCheck 命中详情
 
     if (!(nav > 0)) {
       return {
@@ -532,7 +571,29 @@
       tgtShares[code] = shares;
     }
 
-    // ---- 第一步：卖出（清退不在目标里的 + 减持超配）----
+    // ---- 强制离场判定（止损/止盈）：优先级最高的风控动作 ----
+    // 触线标的从目标组合中剔除（目标权重清零），并在卖出阶段绕过换手预算。
+    // 成本价缺失的持仓无法判定，跳过并在诊断中说明。
+    const costs = o.costs || {};
+    const stopLoss = Number(o.stopLoss) || 0;      // 负数，如 -0.15；0 = 不启用
+    const takeProfit = Number(o.takeProfit) || 0;  // 正数，如 0.30；0 = 不启用
+    if (stopLoss < 0 || takeProfit > 0) {
+      for (const code of Object.keys(cur)) {
+        const cost = Number(costs[code]);
+        if (!(cost > 0)) {
+          if (cur[code].qty > 0) diagnostics.push({ code, type: 'warn', reason: '无成本价，止损/止盈无法判定（按调仓目标处理）' });
+          continue;
+        }
+        const hit = protectiveExitCheck(cost, cur[code].price, stopLoss, takeProfit);
+        if (hit.hit) {
+          protective[code] = hit;
+          delete tgtShares[code];               // 强制清仓：即使它仍在目标组合里
+          diagnostics.push({ code, type: 'protective', reason: hit.reason });
+        }
+      }
+    }
+
+    // ---- 第一步：卖出（强制离场 → 清退不在目标里的 → 减持超配）----
     const sellBudget = maxTurnover * nav;
     const sellCands = [];
     for (const code of Object.keys(cur)) {
@@ -542,16 +603,17 @@
       const delta = c.qty - target;
       if (delta <= 0) continue;
       const exit = !tgtShares[code];
-      sellCands.push({ code, want: delta, exit, over: (c.qty * c.price - target * c.price) });
+      sellCands.push({ code, want: delta, exit, over: (c.qty * c.price - target * c.price), protective: !!protective[code] });
     }
-    // 清仓优先，其余按超配金额从大到小
-    sellCands.sort((a, b) => (b.exit - a.exit) || (b.over - a.over));
+    // 强制离场最优先，其次清仓，其余按超配金额从大到小
+    sellCands.sort((a, b) => ((b.protective - a.protective) || (b.exit - a.exit) || (b.over - a.over)));
 
     let soldValue = 0;
     let cash = cash0;
     for (const cand of sellCands) {
       const c = cur[cand.code];
-      const room = sellBudget - soldValue;
+      // 强制离场是风控动作，不受换手预算约束（否则急跌时会被额度卡住卖不掉）
+      const room = cand.protective ? Infinity : (sellBudget - soldValue);
       if (room <= EPS) {
         diagnostics.push({ code: cand.code, type: 'skip', reason: '已达单边换手上限 ' + r4(maxTurnover) + '，本次不再卖出' });
         continue;
@@ -561,24 +623,26 @@
         diagnostics.push({ code: cand.code, type: 'skip', reason: '可减仓不足 1 手' });
         continue;
       }
-      // 受 T+1 可卖数量与换手预算双重限制
+      // 受 T+1 可卖数量限制（真实规则，强制离场也不例外）
       const sellableLots = Math.floor(c.sellableQty / lotSize);
       if (sellableLots <= 0) {
-        diagnostics.push({ code: cand.code, type: 'locked', reason: 'A股 T+1：当日买入部分下一交易日才可卖出' });
+        diagnostics.push({ code: cand.code, type: 'locked', reason: (cand.protective ? '强制离场标的 ' : '') + 'A股 T+1：当日买入部分下一交易日才可卖出' });
         continue;
       }
       if (sellableLots < lots) {
         diagnostics.push({ code: cand.code, type: 'warn', reason: '部分持仓受 T+1 锁定，仅卖出 ' + (sellableLots * lotSize) + ' 股（计划 ' + (lots * lotSize) + ' 股）' });
         lots = sellableLots;
       }
-      const budgetLots = Math.floor(room / (c.price * lotSize));
-      if (budgetLots < lots) {
-        if (budgetLots <= 0) {
-          diagnostics.push({ code: cand.code, type: 'skip', reason: '剩余换手额度不足 1 手' });
-          continue;
+      if (!cand.protective) {
+        const budgetLots = Math.floor(room / (c.price * lotSize));
+        if (budgetLots < lots) {
+          if (budgetLots <= 0) {
+            diagnostics.push({ code: cand.code, type: 'skip', reason: '剩余换手额度不足 1 手' });
+            continue;
+          }
+          diagnostics.push({ code: cand.code, type: 'warn', reason: '换手上限约束，减持收窄至 ' + (budgetLots * lotSize) + ' 股' });
+          lots = budgetLots;
         }
-        diagnostics.push({ code: cand.code, type: 'warn', reason: '换手上限约束，减持收窄至 ' + (budgetLots * lotSize) + ' 股' });
-        lots = budgetLots;
       }
       const qty = lots * lotSize;
       const value = qty * c.price;
@@ -588,9 +652,12 @@
       cur[cand.code].sellableQty = Math.max(0, cur[cand.code].sellableQty - qty);
       const order = {
         code: cand.code, side: 'sell', lots, qty, price: c.price, value: r2(value),
-        reason: cand.exit
-          ? '跌出目标组合，清仓'
-          : '超出目标权重，减持至 ' + r4((tgtShares[cand.code] || 0) / nav * 100) + '% 附近'
+        protective: !!cand.protective,
+        reason: cand.protective
+          ? protective[cand.code].reason
+          : cand.exit
+            ? '跌出目标组合，清仓'
+            : '超出目标权重，减持至 ' + r4((tgtShares[cand.code] || 0) / nav * 100) + '% 附近'
       };
       sells.push(order);
       orders.push(order);
@@ -673,6 +740,7 @@
       cashBefore: r2(cash0),
       cashAfter: r2(cashAfter),
       nav: r2(nav),
+      protective: Object.keys(protective).map(code => Object.assign({ code }, protective[code])),
       diagnostics
     };
   }
@@ -845,6 +913,8 @@
     const amounts = o.amounts || null;
     const minAvgAmount = Number(o.minAvgAmount) || 0;
     const maxSectorWeight = Number(o.maxSectorWeight) || 0;
+    const stopLoss = Number(o.stopLoss) || 0;      // 负数，如 -0.15；0 = 不启用
+    const takeProfit = Number(o.takeProfit) || 0;  // 正数，如 0.30；0 = 不启用
 
     // ---- 交易日历：所有标的日期并集 ----
     const dateSet = new Set();
@@ -888,6 +958,8 @@
 
     const curve = [];
     const rebalances = [];
+    const protectiveEvents = [];          // 强制离场事件（止损/止盈）
+    let stopCount = 0, takeCount = 0;
     let pending = [];                     // 待执行订单（在 t+1 开盘成交）
     let fees = 0, buyCount = 0, sellCount = 0, realized = 0, wins = 0;
     let turnoverSum = 0, turnoverMax = 0;
@@ -950,8 +1022,13 @@
           if (String(bar.date || '') === date) lastPrice[c] = Number(bar.close);
         }
       }
-      const posQty = {};
-      for (const l of lots) posQty[l.code] = (posQty[l.code] || 0) + l.qty;
+      const posQty = {}, posCostSum = {};
+      for (const l of lots) {
+        posQty[l.code] = (posQty[l.code] || 0) + l.qty;
+        posCostSum[l.code] = (posCostSum[l.code] || 0) + l.qty * l.cost;
+      }
+      const posCost = {};                 // 持仓加权平均成本价
+      for (const c of Object.keys(posQty)) posCost[c] = posCostSum[c] / posQty[c];
       let posValue = 0;
       for (const c of Object.keys(posQty)) posValue += posQty[c] * (Number(lastPrice[c]) || 0);
       const nav = cash + posValue;
@@ -964,6 +1041,35 @@
       });
 
       // ---- 3) 收盘后决策，订单排到次日开盘 ----
+      // 3a) 每日强制离场检查：与调仓周期解耦。急跌不等调仓日，触线次日开盘卖出。
+      //     T+1 当日买入锁定部分无法卖出，顺延到可卖当日再触发。
+      const protectiveTriggered = [];
+      if (t < endT && (stopLoss < 0 || takeProfit > 0)) {
+        for (const c of Object.keys(posQty)) {
+          if (pending.some(x => x.code === c)) continue;    // 防御：已有在途单不重复
+          const p = Number(lastPrice[c]);
+          if (!(p > 0)) continue;
+          const hit = protectiveExitCheck(posCost[c], p, stopLoss, takeProfit);
+          if (!hit.hit) continue;
+          const sellable = lots
+            .filter(l => l.code === c && l.buyIdx < t)
+            .reduce((s, l) => s + l.qty, 0);
+          if (sellable <= 0) continue;                      // 全部 T+1 锁定，明日再判
+          protectiveTriggered.push({ code: c, qty: sellable, hit });
+        }
+        for (const fs of protectiveTriggered) {
+          pending.push({ side: 'sell', code: fs.code, qty: fs.qty, execT: t + 1, protective: true });
+          protectiveEvents.push({
+            date, code: fs.code, type: fs.hit.type,
+            pnlPct: fs.hit.pnlPct, triggerPct: fs.hit.triggerPct, qty: fs.qty,
+            reason: fs.hit.reason
+          });
+          if (fs.hit.type === 'stopLoss') stopCount++; else takeCount++;
+        }
+      }
+      // 在途卖出（强制离场）标的本轮调仓完全跳过，避免重复下单
+      const inFlight = new Set(pending.map(x => x.code));
+
       const due = (t - lastRebalanceT) >= interval;
       if (due && t < endT && typeof o.onProgress === 'function') o.onProgress(t - startT, endT - startT);
       if (!due || t >= endT) continue;
@@ -984,15 +1090,19 @@
 
       const prices = {};
       for (const c of Object.keys(posQty)) {
+        if (inFlight.has(c)) continue;    // 已在途强制离场的标的不再参与调仓
         const p = Number(lastPrice[c]);
         if (isFinite(p) && p > 0) prices[c] = p;
       }
       // 目标标的也必须能拿到价格
+      const tgtW = {};
       for (const c of Object.keys(sel.weights)) {
+        if (inFlight.has(c)) continue;
+        tgtW[c] = sel.weights[c];
         const p = Number(lastPrice[c]);
         if (isFinite(p) && p > 0) prices[c] = p;
       }
-      const holdings = Object.keys(posQty).map(c => {
+      const holdings = Object.keys(posQty).filter(c => !inFlight.has(c)).map(c => {
         const sellable = lots
           .filter(l => l.code === c && l.buyIdx < t)
           .reduce((s, l) => s + l.qty, 0);
@@ -1001,7 +1111,7 @@
 
       const plan = planRebalance({
         holdings, prices,
-        targetWeights: sel.weights,
+        targetWeights: tgtW,
         cash, nav,
         lotSize,
         maxPosition: tpl.maxPosition,
@@ -1009,7 +1119,8 @@
         maxPositions,
         minLotValue: nav * minLotValuePct,
         feeReserve: 0.02,
-        sectors, amounts, minAvgAmount
+        sectors, amounts, minAvgAmount,
+        costs: posCost, stopLoss, takeProfit
       });
 
       for (const ord of plan.orders) {
@@ -1061,6 +1172,7 @@
       days,
       curve,
       rebalances,
+      protectiveEvents,
       stats: {
         initial: r2(initial),
         finalNav: r4(finalNav),
@@ -1076,7 +1188,10 @@
         fees: r2(fees),
         avgTurnover: rebalances.length ? r4(turnoverSum / rebalances.length * 100) : 0,
         maxTurnover: r4(turnoverMax * 100),
-        costRatio: r4(fees / initial * 100)
+        costRatio: r4(fees / initial * 100),
+        protectiveSells: stopCount + takeCount,
+        stopLossCount: stopCount,
+        takeProfitCount: takeCount
       }
     };
   }
@@ -1112,7 +1227,9 @@
       history: [],               // 调仓日志时间线（最近 N 次说明书，新的在前）
       risk: {                    // 高级风控（0 表示不启用）
         maxSectorWeight: 0.4,    // 单一板块权重上限
-        minAvgAmount: 0          // 日均成交额门槛（元），0 = 不启用流动性过滤
+        minAvgAmount: 0,         // 日均成交额门槛（元），0 = 不启用流动性过滤
+        stopLoss: 0,             // 止损线（负数，如 -0.15 = 浮亏 15% 强制清仓；0 = 不启用）
+        takeProfit: 0            // 止盈线（正数，如 0.30 = 浮盈 30% 强制清仓；0 = 不启用）
       },
       stats: {                   // 自动驾驶累计绩效（用于贡献归因）
         realized: 0,             // 已实现盈亏（含卖出费用）
@@ -1127,27 +1244,73 @@
   // 风控参数允许范围
   const RISK_LIMITS = {
     maxSectorWeight: { min: 0.1, max: 1.0 },
-    minAvgAmount: { min: 0, max: 5e9 }
+    minAvgAmount: { min: 0, max: 5e9 },
+    stopLoss: { min: -0.9, max: -0.01 },   // 止损线必须是负数且至少 -1%；0 = 不启用
+    takeProfit: { min: 0.01, max: 2.0 }    // 止盈线必须至少 +1%；0 = 不启用
   };
 
   // 校验并规整风控参数
   function normalizeRisk(risk) {
-    const base = { maxSectorWeight: 0.4, minAvgAmount: 0 };
+    const base = { maxSectorWeight: 0.4, minAvgAmount: 0, stopLoss: 0, takeProfit: 0 };
     const r = risk || {};
     let msw = Number(r.maxSectorWeight);
     let maa = Number(r.minAvgAmount);
+    let sl = r.stopLoss == null || Number(r.stopLoss) === 0 ? 0 : Number(r.stopLoss);
+    let tp = r.takeProfit == null || Number(r.takeProfit) === 0 ? 0 : Number(r.takeProfit);
     if (!isFinite(msw)) msw = base.maxSectorWeight;
     if (!isFinite(maa)) maa = base.minAvgAmount;
+    // 止损/止盈：0 = 不启用；非法或方向错误的值一律回退为不启用（语义安全优先，
+    // 否则「止损 +10%」这种荒谬输入会被 clamp 成 -1% 意外开启止损）
+    if (sl !== 0) {
+      if (!isFinite(sl) || sl > 0) sl = 0;
+      else sl = Math.min(RISK_LIMITS.stopLoss.max, Math.max(RISK_LIMITS.stopLoss.min, sl));
+    }
+    if (tp !== 0) {
+      if (!isFinite(tp) || tp < 0) tp = 0;
+      else tp = Math.min(RISK_LIMITS.takeProfit.max, Math.max(RISK_LIMITS.takeProfit.min, tp));
+    }
     return {
       maxSectorWeight: Math.min(RISK_LIMITS.maxSectorWeight.max,
         Math.max(RISK_LIMITS.maxSectorWeight.min, msw)),
       minAvgAmount: Math.min(RISK_LIMITS.minAvgAmount.max,
-        Math.max(RISK_LIMITS.minAvgAmount.min, maa))
+        Math.max(RISK_LIMITS.minAvgAmount.min, maa)),
+      stopLoss: sl,
+      takeProfit: tp
     };
   }
 
   // 调仓历史保留条数
   const HISTORY_LIMIT = 30;
+
+  // 事后表现打分窗口（结算日数）：调仓后第 N 个结算日收盘的组合收益
+  const SCORE_HORIZONS = [5, 10, 20];
+
+  /**
+   * 单条调仓记录的事后表现打分：dN = 调仓后第 N 个结算日收盘净值 / 调仓时净值 - 1。
+   * 分数在命中窗口的当刻固化（engine.settleDay 末尾调用 updateAutoPilotScores），
+   * 固化后不再随当前净值漂移；若存档从未结算过（旧档升级），用当前净值近似补算。
+   * @param {Object} h history 条目 { dayIndex, nav, scores? }
+   * @param {number} currentNav  当前（结算日收盘）组合净值
+   * @param {number} settledCount 当前累计结算日数
+   * @returns {{ d5, d10, d20 }} 百分比（如 3.21 = +3.21%）或 null（未到期）
+   */
+  function scoreRebalanceEntry(h, currentNav, settledCount) {
+    const out = (h && h.scores)
+      ? { d5: h.scores.d5, d10: h.scores.d10, d20: h.scores.d20 }
+      : { d5: null, d10: null, d20: null };
+    const baseNav = Number(h && h.nav);
+    const di = Number(h && h.dayIndex);
+    if (!(baseNav > 0) || !isFinite(di) || di < 0) return out;
+    for (const n of SCORE_HORIZONS) {
+      const key = 'd' + n;
+      if (out[key] != null) continue;                    // 已固化，不随时间漂移
+      if (Number(settledCount) >= di + n) {
+        const cur = Number(currentNav);
+        out[key] = (cur > 0) ? r4((cur / baseNav - 1) * 100) : null;
+      }
+    }
+    return out;
+  }
 
   // 状态机：根据净值与配置推导应处于什么状态
   function resolveStatus(autoPilot, nav, liquidationNav) {
@@ -1164,11 +1327,11 @@
     OVERRIDE_RANGE, OVERRIDABLE, DEFAULT_EXPOSURE,
     // 配置
     normalizeTemplate, resolveFactors, emptyAutoPilot, resolveStatus, shouldRebalance,
-    HISTORY_LIMIT, RISK_LIMITS, normalizeRisk,
+    HISTORY_LIMIT, RISK_LIMITS, normalizeRisk, SCORE_HORIZONS, scoreRebalanceEntry,
     // 选股
     selectCandidates, buildTargetWeights, capAndNormalize, applySectorCap,
     // 调仓
-    planRebalance, estimateCost,
+    planRebalance, estimateCost, protectiveExitCheck,
     // 回测
     autoPilotBacktest
   };

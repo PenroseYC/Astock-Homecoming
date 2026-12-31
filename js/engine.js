@@ -1349,6 +1349,10 @@
     else if (state.phase === 'defeat') lines.push(survivors.length ? '⏰ 交易周结束，魔王仍盘踞K线黑山。' : '☠️ 出战队员全部清盘，公会暂退。');
 
     evaluateAchievements(state, report);
+    // 军师调仓事后表现打分：在命中 5/10/20 日窗口的结算日收盘固化分数。
+    // 放在结算完成之后（净值已按当日收盘价更新），每个结算日恰好跑一次，
+    // 保证 dN 严格等于「调仓后第 N 个结算日收盘」的组合收益。
+    updateAutoPilotScores(state);
     return { ok: true, report };
   }
 
@@ -1853,8 +1857,22 @@
     const tplRes = AP.normalizeTemplate(ap.templateId, ap.customParams);
     if (!tplRes.template) return { ok: false, msg: '未知军师模板。' };
     const tpl = tplRes.template;
+    const risk = AP.normalizeRisk(ap.risk);
 
-    if (!o.force && !AP.shouldRebalance({
+    // 强制离场预判：每个结算日都检查，与调仓周期解耦。
+    // 触发止损/止盈的队员即使未到调仓日，也照常生成说明书（只含离场单）。
+    let protectiveHits = [];
+    if (risk.stopLoss < 0 || risk.takeProfit > 0) {
+      for (const p of positionsOf(m)) {
+        if (!(p.cost > 0) || !(p.qty > 0)) continue;
+        const q = state.snapshot.stocks[p.code];
+        if (!(q && q.price > 0)) continue;
+        const hit = AP.protectiveExitCheck(p.cost, q.price, risk.stopLoss, risk.takeProfit);
+        if (hit.hit) protectiveHits.push(Object.assign({ code: p.code }, hit));
+      }
+    }
+
+    if (!o.force && !protectiveHits.length && !AP.shouldRebalance({
       rebalanceFreq: tpl.rebalanceFreq,
       lastRebalanceDay: ap.lastRebalanceDay,
       settledCount: state.settledCount
@@ -1864,7 +1882,6 @@
 
     const panel = panelByCode || {};
     // 风控：板块集中度上限 + 流动性门槛（默认值来自 AP.emptyAutoPilot().risk）
-    const risk = AP.normalizeRisk(ap.risk);
     const sectors = {};
     const amounts = {};
     // 基本面因子：PE/PB 就在行情快照里（腾讯 p[39]/p[46]、东财 f9/f23），零额外请求。
@@ -1918,9 +1935,11 @@
       const q = state.snapshot.stocks[code];
       if (q && q.price > 0) prices[code] = q.price;
     }
-    const holdings = positionsOf(m).map(p => ({
-      code: p.code, qty: p.qty, sellableQty: sellableQty(state, m, p.code)
-    }));
+    const costs = {};
+    const holdings = positionsOf(m).map(p => {
+      if (p.cost > 0) costs[p.code] = p.cost;
+      return { code: p.code, qty: p.qty, sellableQty: sellableQty(state, m, p.code) };
+    });
 
     const plan = AP.planRebalance({
       holdings, prices,
@@ -1935,7 +1954,10 @@
       feeReserve: 0.02,
       sectors,
       amounts,
-      minAvgAmount: risk.minAvgAmount
+      minAvgAmount: risk.minAvgAmount,
+      costs,
+      stopLoss: risk.stopLoss,
+      takeProfit: risk.takeProfit
     });
 
     const cost = AP.estimateCost(plan.orders, {
@@ -1969,7 +1991,11 @@
       factorUsed: sellSel.resolved.factorUsed,
       degraded: !!sellSel.degraded,
       degradeReason: sellSel.degradeReason || '',
-      risk: { maxSectorWeight: risk.maxSectorWeight, minAvgAmount: risk.minAvgAmount },
+      risk: {
+        maxSectorWeight: risk.maxSectorWeight, minAvgAmount: risk.minAvgAmount,
+        stopLoss: risk.stopLoss, takeProfit: risk.takeProfit
+      },
+      protective: protectiveHits,
       sectorCoverage,
       fundamentalCoverage,
       factorSnapshot,
@@ -2090,6 +2116,23 @@
   }
 
   /**
+   * 军师调仓事后表现打分：结算日收盘调用（settleDay 末尾）。
+   * 对每名队员的调仓日志逐条检查 5/10/20 日窗口，到期的固化分数。
+   * 口径：调仓后第 N 个结算日收盘净值 / 调仓时净值 - 1（百分比）。
+   */
+  function updateAutoPilotScores(state) {
+    if (!AP || !AP.scoreRebalanceEntry) return;
+    for (const m of state.members || []) {
+      const ap = m && m.autoPilot;
+      if (!ap || !Array.isArray(ap.history) || !ap.history.length) continue;
+      const curNav = accountValue(state, m);
+      for (const h of ap.history) {
+        h.scores = AP.scoreRebalanceEntry(h, curNav, state.settledCount);
+      }
+    }
+  }
+
+  /**
    * 自动驾驶贡献归因：把「自动调仓创造了多少」从总净值变化里拆出来。
    * 说明：realized 为自动卖出的已实现盈亏（已扣卖出费用）；
    *       unrealized 为当前仍持有的自动建仓标的的浮动盈亏（按快照价估算）。
@@ -2206,6 +2249,7 @@
     ensureAutoPilot, autoPilotUniverse, setAutoPilot, autoPilotStatus,
     buildAutoPilotPlan, executeAutoPilot, runAutoPilots,
     autoPilotAttribution, autoPilotAttributionAll, autoPilotHistory,
+    updateAutoPilotScores,
     navStr, signed, round2, round4, clamp
   };
 });

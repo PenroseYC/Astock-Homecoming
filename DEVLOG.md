@@ -472,3 +472,25 @@
 - **东财不再是任何功能的唯一依赖**；彻底挂掉也不影响行情、K 线、搜索、行业、成分股。
 
 **教训**：上游数据源不可靠时，正确做法是**让功能优雅降级 + 如实披露覆盖率**，而不是拿残缺数据当完整数据算——后者会产出「看起来正常、实际错误」的结果。
+
+## 2026-12-31 · v2.7.0 军师强化：强制离场（止损/止盈）+ 调仓事后表现打分
+
+**背景**：v2.6.0 验收清单明确留白的两个 P1 项，本次全量交付。资源版本 `?v=2.10` / SW `battlestock-v2.10`。
+
+**强制离场（止损/止盈）**（`js/autoPilot.js` + `js/engine.js` + `js/ui.js`）：
+- 新增纯函数 `protectiveExitCheck(cost, price, stopLoss, takeProfit)`：浮亏触止损线 / 浮盈触止盈线即命中，返回类型、盈亏百分比与可读 reason。
+- `planRebalance` 新增 `costs / stopLoss / takeProfit` 输入：命中标的从目标组合剔除（目标权重清零）、卖出**绕过单边换手上限**（风控动作不被额度卡死）、仍遵守 T+1 真实规则（当日买入锁定部分顺延），订单带 `protective` 标记，说明书与诊断写入触发原因。
+- **engine 结算日即检**：`buildAutoPilotPlan` 在调仓周期判定**之前**先对全部持仓做强制离场预判——触发即视为到期，未到调仓日的队员也会生成「只含离场单」的说明书并真实落盘。急跌不等调仓日。
+- **回测逐日检查**：`autoPilotBacktest` 每个交易日收盘后检查持仓加权成本 vs 收盘价，触线次日开盘卖出（与调仓订单同一执行模型）；在途离场标的当轮调仓完全剔除，防止双单。回测统计新增 `protectiveSells / stopLossCount / takeProfitCount` 与 `protectiveEvents` 明细。
+- 配置：`autoPilot.risk.stopLoss`（负数，0=不启用）/ `takeProfit`（正数，0=不启用）；`normalizeRisk` 校验——**非法或方向错误的值一律回退为不启用**（避免「止损 +10%」被 clamp 成 -1% 意外开启）；UI 风控面板新增两条滑块（止损 -50%~0、止盈 0~100%）；默认关闭，旧存档行为不变。
+
+**调仓事后表现打分（5/10/20 日）**（`js/autoPilot.js` + `js/engine.js` + `js/ui.js`）：
+- 新增 `scoreRebalanceEntry(h, currentNav, settledCount)`：dN = 调仓后第 N 个结算日收盘净值 / 调仓时净值 − 1。调仓日志条目自带 `dayIndex`/`nav` 锚点，无需额外快照。
+- `settleDay` 末尾新增 `updateAutoPilotScores(state)`：每名队员逐条检查 5/10/20 日窗口，**在命中窗口的结算日收盘固化分数**，固化后不随当前净值漂移；分数挂 `h.scores` 子对象，不污染日志顶层字段。
+- 调仓日志 UI 每条新增「事后 5/10/20 日」行：红涨绿跌，未到期显示「未到期」。
+- 口径说明：dN 是组合绝对收益（调仓组合收益率），非相对基准超额；基准超额见军师计划 P2 留白。
+
+**验证**：新增 `tests/autoPilotProtective.test.js` 55 项全绿（纯函数 15 + planRebalance 集成 12 + normalizeRisk 7 + 回测暴跌有效性 6 + engine 结算日即检 7 + 打分纯函数 6 + engine 打分集成 2+）；全量回归：engine 15 + strategies 13 + indicators 15 + factors 69 + autoPilot 104 + backtest 53 + engine 集成 18 + UI 14 + uiSmoke 40 + parity 36 组合全部通过；`node --check` 全部 JS + `py_compile` 通过。
+- 回测有效性实测：70 日缓涨建仓 + 25 日每日 -4.5% 暴跌场景，开启 -15% 止损后触发 19 次离场，最终净值 0.495 vs 不开启 0.387，最大回撤 57.3% vs 66.6%。
+- engine 打分实测：demo 模式连续 20 个结算日，d5/d10/d20 依次在 dayIndex+5/+10/+20 的结算日固化。
+- 文档：PLAN.md 第五节新增「D. 统筹排期」（主计划 P2/P3 与军师留白项合并优先级表）；`PLAN_AutoStockSelection.md` 留白清单同步勾销。

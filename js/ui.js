@@ -1880,6 +1880,21 @@
           <b>${risk && risk.minAvgAmount > 0 ? (risk.minAvgAmount / 1e4).toFixed(0) + '万' : '不启用'}</b>
           <span class="code">日均成交额下限</span>
         </div>
+        <div class="ap-tune-row">
+          <span>止损线</span>
+          <input type="range" data-act="ap-risk" data-field="stopLoss"
+            min="-0.5" max="0" step="0.01" value="${risk ? risk.stopLoss : 0}">
+          <b>${risk && risk.stopLoss < 0 ? (risk.stopLoss * 100).toFixed(0) + '%' : '不启用'}</b>
+          <span class="code">浮亏触线强制清仓</span>
+        </div>
+        <div class="ap-tune-row">
+          <span>止盈线</span>
+          <input type="range" data-act="ap-risk" data-field="takeProfit"
+            min="0" max="1" step="0.05" value="${risk ? risk.takeProfit : 0}">
+          <b>${risk && risk.takeProfit > 0 ? (risk.takeProfit * 100).toFixed(0) + '%' : '不启用'}</b>
+          <span class="code">浮盈触线锁定收益</span>
+        </div>
+        <div class="ap-desc">止损/止盈在每次结算时都会检查（不等调仓日），触线即离场、不受换手上限约束，但仍遵守 T+1 真实规则。</div>
         <div class="ap-desc">板块上限与流动性门槛会作用到选股与下单两侧，调仓说明书里会列出被剔除的标的与原因。</div>
       </div>` : '';
 
@@ -1900,6 +1915,12 @@
             + (report.sectorCoverage != null && report.sectorCoverage < 0.6
               ? `（板块数据覆盖 ${Math.round(report.sectorCoverage * 100)}%，未知板块不参与封顶）`
               : '') + '</span>' : ''}
+        ${report.risk && report.risk.stopLoss < 0
+          ? `<span>止损线 <b>${(report.risk.stopLoss * 100).toFixed(0)}%</b></span>` : ''}
+        ${report.risk && report.risk.takeProfit > 0
+          ? `<span>止盈线 <b>${(report.risk.takeProfit * 100).toFixed(0)}%</b></span>` : ''}
+        ${(report.protective || []).length
+          ? `<span>🛑 强制离场 <b>${report.protective.length}</b> 只</span>` : ''}
         ${report.fundamentalCoverage != null
           ? `<span>基本面覆盖 <b>${Math.round(report.fundamentalCoverage * 100)}%</b>`
             + (report.fundamentalCoverage < 0.6
@@ -2031,6 +2052,8 @@
         ${row('平均换手', r => r.stats.avgTurnover.toFixed(1) + '%')}
         ${row('成交笔数', r => `${r.stats.trades}（买 ${r.stats.buyCount} / 卖 ${r.stats.sellCount}）`)}
         ${row('卖出胜率', r => r.stats.winRate == null ? '—' : r.stats.winRate.toFixed(0) + '%')}
+        ${row('强制离场', r => r.stats.protectiveSells
+          ? `🛑 止损 ${r.stats.stopLossCount} 次 / 🎯 止盈 ${r.stats.takeProfitCount} 次` : '—')}
         ${row('累计费用', r => `${money(r.stats.fees)}（占本金 ${r.stats.costRatio.toFixed(2)}%）`)}
         ${row('已实现盈亏', r => `<span class="${r.stats.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.realized >= 0 ? '+' : ''}${money(r.stats.realized)}</span>`)}
       </tbody></table></div>`;
@@ -2272,6 +2295,19 @@
   function apLogHTML(state, m) {
     const rows = E.autoPilotHistory(state, m.id, 20);
     if (!rows.length) return '<div class="empty-hint">还没有调仓记录。开启智能托管并在交易时段点「立即调仓」后，这里会留下完整的调仓时间线。</div>';
+    const APM = root.AutoPilot || {};
+    const curNav = E.accountValue(state, m);
+    const scoreCell = h => {
+      if (!APM.scoreRebalanceEntry) return '';
+      const s = APM.scoreRebalanceEntry(h, curNav, state.settledCount);
+      if (s.d5 == null && s.d10 == null && s.d20 == null) {
+        return '<span class="muted">事后 5/10/20 日：未到期</span>';
+      }
+      const fmt = v => v == null
+        ? '<b class="muted">—</b>'
+        : `<b class="${v >= 0 ? 'pnl-up' : 'pnl-down'}">${v >= 0 ? '+' : ''}${v.toFixed(2)}%</b>`;
+      return `<span>事后 5日 ${fmt(s.d5)} / 10日 ${fmt(s.d10)} / 20日 ${fmt(s.d20)}</span>`;
+    };
     const cards = rows.map((h, i) => {
       const orders = (h.orders || []).map(o => {
         const s = E.stockByCode(o.code);
@@ -2296,6 +2332,7 @@
           <span class="muted">换手 ${(Number(h.turnover) * 100).toFixed(1)}% · 成交 ${h.executed}/${h.planned} 笔 · 净值 ${Number(h.nav).toFixed(0)}</span>
         </div>
         <div class="ap-desc">入选（${(h.selected || []).length} 只）：${selNames || '—'}</div>
+        <div class="ap-desc">${scoreCell(h)}</div>
         ${orders ? `<div class="table-wrap" style="max-height:200px"><table class="ap-orders">
           <thead><tr><th>方向</th><th>标的</th><th>数量</th><th>金额</th><th>回执</th><th>已实现</th><th>理由</th></tr></thead>
           <tbody>${orders}</tbody></table></div>` : '<div class="ap-desc">本次无成交。</div>'}
@@ -2863,6 +2900,8 @@
     if (label) {
       if (field === 'topN') label.textContent = String(Math.round(val));
       else if (field === 'minAvgAmount') label.textContent = val > 0 ? (val / 1e4).toFixed(0) + '万' : '不启用';
+      else if (field === 'stopLoss') label.textContent = val < 0 ? (val * 100).toFixed(0) + '%' : '不启用';
+      else if (field === 'takeProfit') label.textContent = val > 0 ? (val * 100).toFixed(0) + '%' : '不启用';
       else label.textContent = (val * 100).toFixed(0) + '%';
     }
   }

@@ -141,9 +141,24 @@
 9. ~~**前端自动化回归**~~ → **已落地**：`tests/uiSmoke.test.js`（40 项，覆盖空存档/招募/交易/各弹窗/侦察兵/鉴宝/K线/结算/终局/旧存档）+ `tests/autoPilotUi.test.js`（14 项，军师面板交互）用最小 DOM 桩加载真实 `ui.js`。CDP 级真实浏览器点击仍待入库。
 10. **性能与体积**：长局（trades 400、history 上百日）下曲线/表格渲染开销，必要时分页/虚拟滚动。
 11. ~~**一键启动脚本**~~ → 已有 `start.bat` / `start.sh` / Dockerfile / docker-compose。
-12. **部署提醒**：每次发布静态资源变更需同步递增 `sw.js` 的 `CACHE` 与 `index.html` 的 `?v=`（现为 **v2.9**），并重启 `server.py` 加载后端改动。
+12. **部署提醒**：每次发布静态资源变更需同步递增 `sw.js` 的 `CACHE` 与 `index.html` 的 `?v=`（现为 **v2.10**），并重启 `server.py` 加载后端改动。
 13. ~~**军师 Phase 2（回测与复盘）**~~ → **已完成**，见 `PLAN_AutoStockSelection.md`：回测引擎与面板、贡献归因、调仓日志时间线、模板微调面板、复盘报告导出。
-14. **军师 Phase 3（可选增强）**：价格止损/止盈规则、调仓事后 5/10/20 日表现打分、回测基准超额收益、ROE/负债/现金流/股息率因子（需财报数据源）。
+14. ~~**军师 Phase 3：价格止损/止盈、事后 5/10/20 日表现打分**~~ → **已完成（v2.7.0，2026-12-31）**：强制离场层每次结算即检（绕过换手、遵守 T+1、回测逐日检查）；打分在命中窗口的结算日收盘固化并展示于调仓日志。剩余军师留白：回测基准超额收益（`excessVsBench`）、ROE/负债/现金流/股息率因子（需财报数据源）、CDP 真实浏览器回归。
+
+### D. 统筹排期 · 两条待办线合并优先级（2026-12-31）
+
+主计划（RPG/工程）与军师计划（量化）的剩余项按同一优先级推进：
+
+| 优先级 | 事项 | 来源 | 说明 |
+|---|---|---|---|
+| P1 | 界面展示强化（登录奖励弹窗、14 日休整进度） | 主计划 A4 | 工作量最小、直接补齐 v2.2 规则体验闭环 |
+| P1 | 回测基准超额收益 + 滑点建模 | 军师 | 量化侧「是否跑赢大盘」当前无法量化，价值高 |
+| P2 | 战报复盘（逐日回看结算明细） | 主计划 B8 | 与军师调仓日志风格一致，共用时间线 UI 模式 |
+| P2 | 魔王技能日历 | 主计划 B6 | 让玩家提前调仓，与军师玩法互补 |
+| P2 | ROE/负债/现金流/股息率因子 | 军师 | 需财报数据源，解锁「质量护城河」模板 |
+| P2 | 装备槽/天赋解锁、声望经济+战术预设 | 主计划 B5/B7 | RPG 深度 |
+| P3 | 长局性能优化（分页/虚拟滚动） | 主计划 C10 | 数据量增长后必要 |
+| P3 | 补齐 2% 标的行业、CDP 真实浏览器回归 | 军师 | 锦上添花 |
 
 ## 六、验证清单（每次改动必跑）
 
@@ -160,7 +175,7 @@ node tests/engine.test.js && node tests/strategies.test.js && node tests/indicat
 # 3) 军师自动驾驶
 node tests/factors.test.js && node tests/autoPilot.test.js
 node tests/autoPilotBacktest.test.js && node tests/autoPilotEngine.test.js
-node tests/autoPilotUi.test.js
+node tests/autoPilotUi.test.js && node tests/autoPilotProtective.test.js
 
 # 4) 全应用渲染冒烟 + 跨语言因子一致性
 node tests/uiSmoke.test.js
