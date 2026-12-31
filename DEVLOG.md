@@ -694,6 +694,8 @@
 
 **回归**：`tests/cdpSmoke.js` 新增真实浏览器断言「实时涨跌气泡出现（轮询等待行情快照渲染后弹出）」——注意 cdpSmoke 基于 `git archive HEAD`，断言仅在代码提交后生效。
 
+**视觉调优（用户反馈「框小、数字被遮挡」）**：headless 截图实测（Page.captureScreenshot + getBoundingClientRect 量尺寸）确认两点——①气泡数字 15px 与游戏粗大卡通 UI 不协调；②首屏登录弹窗 `modal-mask`（z-index 70）压住气泡（60）。修复：数字 15→19px 加粗、气泡加宽（min-width 86px、描边 3px）、台词 12.5px；弹窗打开时推迟 1.5s 补弹（`lastBubbleSig` 延迟置位，关掉弹窗后自动呈现）。实测尺寸：带台词气泡 90×42 → 110×57。
+
 **验证**：全量 12 套件全绿；`node --check` 通过；CDP 真实浏览器冒烟（提交后含气泡断言）通过。
 
 ---
