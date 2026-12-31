@@ -213,6 +213,8 @@ async function main() {
     await clickAndWait('#btn-trial', 600);
     ok((await evalJson(`!!document.getElementById('trial-modal') && document.querySelectorAll('.trial-unit.ally').length >= 1`)) === true,
       '历练面板打开且出战队员上舞台');
+    ok((await evalJson(`!!document.getElementById('trial-share')`)) === true, '历练：分享卡入口（📸 分享）存在');
+    ok((await evalJson(`!!document.querySelector('.trial-speeds .trial-speed.active[data-speed="1"]')`)) === true, '历练：加速 ×1/×2/×3 按钮存在且默认 ×1');
     const trialRun = async () => evalJson(`(() => { try {
         const r = JSON.parse(localStorage.getItem('battlestock_v2_run')); const t = (r && r.trial) || {}; const s = t.stats || {};
         return { bestFloor: t.bestFloor || 0, wins: s.wins || 0, battles: s.battles || 0, autoBreak: !!t.autoBreak, speed: t.speed || 1 };
@@ -243,8 +245,18 @@ async function main() {
     ok((await evalJson(`!!document.querySelector('.trial-bag')`)) === true, '历练：装备页签可切换');
     await clickAndWait('[data-trial="tab"][data-tab="attr"]', 400);
     ok((await evalJson(`/属性点/.test(document.getElementById('trial-body').textContent)`)) === true, '历练：属性页签可切换');
+    ok((await evalJson(`document.querySelectorAll('[data-trial="attr-member"]').length >= 1`)) === true, '历练：属性页有队员切换（每名队员可各自加点/转职）');
     await clickAndWait('[data-trial="close"]', 400);
     ok((await evalJson(`!document.getElementById('trial-modal')`)) === true, '历练：面板再次关闭即移除');
+    // 13b) v4.2 名人堂「历练榜」（组合总览 → 名人堂）：最高层 / 最高战力 / 最高秒伤 / 登顶用时 + 导出历练卡入口
+    await clickAndWait('#btn-portfolio', 600);
+    await clickAndWait('[data-act="open-hall"]', 400);
+    const hallTxt = await evalJson(`(document.getElementById('hall-body')||{}).textContent || ''`);
+    ok(/历练榜/.test(hallTxt) && /最高层/.test(hallTxt) && /最高战力/.test(hallTxt) && /最高秒伤/.test(hallTxt) && /登顶用时/.test(hallTxt), '名人堂：历练榜四项齐全', hallTxt.slice(0, 160));
+    ok((await evalJson(`/第 1 层/.test((document.getElementById('hall-body')||{}).textContent||'')`)) === true, '名人堂：历练榜最高层与存档 bestFloor 一致（第 1 层）');
+    ok((await evalJson(`!!document.getElementById('btn-share-trial')`)) === true, '名人堂：导出历练卡入口存在');
+    await clickAndWait('[data-act="close-hall"]', 300);
+    await clickAndWait('[data-act="close-portfolio"]', 300);
 
     // 14) 全程零 JS 报错
     ok(consoleErrors.length === 0, '全程零 JS 报错', consoleErrors.slice(0, 3).join(' | '));

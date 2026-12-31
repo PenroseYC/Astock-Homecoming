@@ -339,8 +339,8 @@
     { id: 'streak3', name: '三连阳', desc: '单名队员连续 3 个交易日跑赢两魔王' },
     { id: 'diversified', name: '不把鸡蛋放一篮', desc: '单名队员同时持有 5 个以上板块' },
     { id: 'captain_win', name: '团长带队', desc: '任命队长并完成屠魔' },
-    { id: 'talent_master', name: '专精满点', desc: '任意队员单项天赋升至满级' },
-    { id: 'level_max', name: '满级股神', desc: '任意队员升至 Lv.500' },
+    { id: 'talent_master', name: '专精满点', desc: '历练中任一队员单项属性点满 150（v4.0 起替代旧天赋）' },
+    { id: 'level_max', name: '满级股神', desc: '历练中任意队员升至 Lv.500' },
     // ===== A6 成就墙扩充 =====
     { id: 'trader_50', name: '千股斩', desc: '累计交易过 50 只不同股票' },
     { id: 'appraiser_10', name: '鉴宝宗师', desc: '单周目鉴宝 S 级 ≥10 次' },
@@ -348,8 +348,8 @@
     { id: 'wind_rider', name: '驭风者', desc: 'ADX>25 期间持仓收益为正 ×7 日' },
     { id: 'four_bosses', name: '四面楚歌', desc: '同周目击败 4 种不同魔王' },
     { id: 'iron_chicken', name: '铁公鸡', desc: '单周目手续费 <100 元通关' },
-    { id: 'level_100', name: '百战老兵', desc: '任意队员升至 Lv.100' },
-    { id: 'level_300', name: '三百年道行', desc: '任意队员升至 Lv.300' },
+    { id: 'level_100', name: '百战老兵', desc: '历练中任意队员升至 Lv.100' },
+    { id: 'level_300', name: '三百年道行', desc: '历练中任意队员升至 Lv.300' },
     { id: 'rich_10m', name: '千万身家', desc: '花名册总资产突破 1000 万' },
     { id: 'streak_7', name: '七连阳', desc: '单名队员连续 7 个交易日跑赢两魔王' }
   ];

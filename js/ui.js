@@ -6,6 +6,11 @@
   const M = root.MarketSource;
   const D = E.D;
   const C = E.C;
+  const Trial = root.TrialEngine;          // v4.2 历练引擎（名人堂历练榜 / 成就墙）；Node 冒烟测试下可能为空
+  const TrialData = root.TrialData || { TRIAL_ACHIEVEMENTS: [] };
+  // 成就全集 = 主线成就 + 历练成就（单一来源：data.js ACHIEVEMENTS ∪ trialData.js TRIAL_ACHIEVEMENTS）
+  const ALL_ACHIEVEMENTS = D.ACHIEVEMENTS.concat(TrialData.TRIAL_ACHIEVEMENTS || []);
+  const achById = id => ALL_ACHIEVEMENTS.find(x => x.id === id) || null;
 
   let ctx = null;
   let selectedMemberId = null;
@@ -1318,9 +1323,26 @@
       achievements: (meta.achievements || []).length,
       date: '累计 ' + (meta.runs || 0) + ' 局 · 胜 ' + (meta.wins || 0) + ' 次', current: false
     });
+    // v4.2 历练榜（PLAN_Trial §5.6）：最高层 / 最高战力 / 最高秒伤 / 登顶用时（首次有队员 Lv500 的天数）
+    const rec = Trial && Trial.hallRecord && state ? Trial.hallRecord(state) : null;
+    const num = n => Number(n || 0).toLocaleString('en-US');
+    const trialHTML = rec ? `
+      <div class="hall-trial">
+        <h4>⚔️ 历练榜</h4>
+        <div class="hall-trial-grid">
+          <span>🏔️ 最高层 <b>第 ${rec.bestFloor} 层</b>${rec.peakUnlocked ? ' · 巅峰层已开放' : ''}</span>
+          <span>💪 最高战力 <b>${num(rec.teamPower)}</b></span>
+          <span>⚡ 最高秒伤 <b>${num(rec.maxDps)}</b></span>
+          <span>🏁 登顶用时 <b>${rec.summitDays ? rec.summitDays + ' 天' : '—'}</b></span>
+        </div>
+        <div class="muted">累计击杀 ${num(rec.kills)} · 首领 ${num(rec.bossKills)}${rec.summitDays ? '' : ' · 登顶用时 = 首场结算 → 首名队员 Lv500'}</div>
+      </div>` : '';
     return `<div class="hall-card">
       <div class="hall-head"><h4>📜 赛季名人堂</h4>
-        <button class="btn btn-mini" data-act="export-hall">📸 导出战绩卡</button>
+        <span class="hall-btns">
+          ${rec ? '<button class="btn btn-mini" data-act="share-trial-card" id="btn-share-trial">⚔️ 导出历练卡</button>' : ''}
+          <button class="btn btn-mini" data-act="export-hall">📸 导出战绩卡</button>
+        </span>
       </div>
       <div class="hall-list">${entries.map(e => `
         <div class="hall-item ${e.current ? 'current' : ''}">
@@ -1335,7 +1357,8 @@
           </div>
         </div>`).join('')}
       </div>
-      <div class="muted hall-note">战绩卡包含：章节/天数/总输出/存活队员/称号墙，导出为 PNG 分享</div>
+      ${trialHTML}
+      <div class="muted hall-note">战绩卡包含：章节/天数/总输出/存活队员/称号墙，导出为 PNG 分享；历练卡包含：区域层数/转职等级称号/最高秒伤</div>
     </div>`;
   }
 
@@ -2856,10 +2879,10 @@
         <div class="log-list">${report.lines.map(l => `<div>${esc(l)}</div>`).join('')}</div>
       </div>
       ${terminal ? `<div class="codex-section"><h3>📜 公会战绩碑</h3>
-        <p>历史通关 <b>${meta.wins}</b> 次 · 最高周目 <b>${meta.bestChapter}</b> · 累计输出 <b>${meta.totalDamage.toFixed(1)} 万</b> · 成就 <b>${meta.achievements.length}/${D.ACHIEVEMENTS.length}</b></p>
+        <p>历史通关 <b>${meta.wins}</b> 次 · 最高周目 <b>${meta.bestChapter}</b> · 累计输出 <b>${meta.totalDamage.toFixed(1)} 万</b> · 成就 <b>${meta.achievements.length}/${ALL_ACHIEVEMENTS.length}</b></p>
       </div>` : ''}
       ${state.runAchievements.length ? `<div class="codex-section"><h3>🏅 本场解锁成就</h3><div class="ach-grid">${state.runAchievements.map(id => {
-        const a = D.ACHIEVEMENTS.find(x => x.id === id);
+        const a = achById(id);
         return a ? `<div class="ach"><b>${esc(a.name)}</b>${esc(a.desc)}</div>` : '';
       }).join('')}</div></div>` : ''}
       <div class="share-card-wrap">
@@ -2890,9 +2913,9 @@
           团队当日涨幅 R = 全体出战队员组合净值合计 ÷ 上日合计 − 1<br>
           超额 Δ = (R − 对应指数当日涨幅) × 100（百分点）<br>
           Δ &gt; 0：BOSS 基准扣血 = Δ × ${C.bossDamagePerPP}（例：指数 −1%、团队 +1% → Δ=2 → 基准 2×10000 = 2 万），
-          再乘旧版全部输出倍率：受击系数 × 职业 × 等级/天赋 × 姿态 × 阵型 × 羁绊 × 科技 × 队长 × 套装 × 热点 × 圣物 × 抄底 × 专精(1.10) × 暴击(1.5) × 魔王机制<br>
+          再乘旧版全部输出倍率：受击系数 × 职业 × 姿态 × 阵型 × 羁绊 × 科技 × 队长 × 套装 × 热点 × 圣物 × 抄底 × 专精(1.10) × 暴击(1.5) × 魔王机制<br>
           Δ &lt; 0：<b>每名</b>队员 HP 基准扣血 = |Δ| × ${C.memberDamagePerPP}（例：BOSS +1%、团队 −1% → Δ=−2 → 基准 200），
-          再乘旧版全部承伤倍率：魔王反击系数 × 职业减伤 × 姿态 × 阵型 × 科技 × 羁绊 × 天赋 × 魔王机制<br>
+          再乘旧版全部承伤倍率：魔王反击系数 × 职业减伤 × 姿态 × 阵型 × 科技 × 羁绊 × 魔王机制<br>
           伤害/扣血按队员逐人计算倍率后按团队口径汇总；BOSS 血量显示单位为「万」（1 万 = 10000 点），队员满血 ${C.memberMaxHp}。<br>
           回血：牧师祷言 / 计策「复盘奶茶」等原有技能照常生效；每 <b>14 个交易日</b>自动休整，全员 HP 回满。<br>
           清盘：队员 HP 归零，或组合净值跌破 ${nav(C.liquidationNav)}，即清盘退场（可 20 声望重新募资满血回归）。
@@ -2903,10 +2926,11 @@
         <div class="ach-grid">${D.CLASSES.map(c => `<div class="ach"><b>${c.icon} ${esc(c.name)}</b>【${esc(c.passiveName)}】${esc(c.passiveDesc)}<br><span class="muted">专精：${esc(c.affinitySector)}</span></div>`).join('')}</div>
       </div>
       <div class="codex-section"><h3>四、队员养成与组合机制</h3>
-        <p class="muted">✅ v2.2 起：新规则只把伤害/扣血的<b>基数</b>换成「团队超额 × 10000 / 差值 × 100」；旧版全部倍率与魔王机制（职业/等级/姿态/阵型/羁绊/科技/热点/套装/圣物/鉴宝/暴击/魔王机制）<b>照常叠加</b>，逐队员计算后汇总。</p>
+        <p class="muted">✅ v2.2 起：新规则只把伤害/扣血的<b>基数</b>换成「团队超额 × 10000 / 差值 × 100」；旧版倍率与魔王机制（职业/姿态/阵型/羁绊/科技/热点/套装/圣物/鉴宝/暴击/魔王机制）<b>照常叠加</b>，逐队员计算后汇总。v4.0 起等级与天赋<b>不再</b>参与主线乘区——队员养成整体搬到独立的「⚔️ 历练」线。</p>
         <ul>
           <li><b>重命名</b>：点队员卡右上角 ✏️ 随时改代号，历史战报与交易流水同步改名，持仓/等级/净值不变。</li>
-          <li><b>等级与称号</b>：等级上限 500 级；结算获得经验（出战保底 10、全胜 +8、暴击 +5）；每 5 级 1 天赋点（满级 100 点）；每 20 级晋升一个称号，从「见习韭菜」一路到「传说股神」，共 26 阶。</li>
+          <li><b>等级与称号</b>：等级上限 500 级，经验<b>只来自历练</b>（试炼塔打怪 / 挂机 / 副本 / 离线），收盘结算不发经验；每升 1 级得 1 点属性点（力量/体魄/铁骨/锐眼/鸿运，单条上限 150，可在历练面板分配与洗点）；每 20 级晋升一个称号，从「见习韭菜」一路到「传说股神」，共 26 阶。</li>
+          <li><b>历练试炼塔</b>：顶栏「⚔️ 历练」进入。500 层主塔（5 区 × 100 层，每 10 层层主、每 100 层首领），1 回合 = 1 秒自动战斗，可手点大招；自动连破默认开（败则退回挂机层），加速 ×1/×2/×3 免费；装备 4 槽 5 品阶可强化/升阶/分解；转职 5 阶（破凡→登神）；通关 500 层且任一出战队员 5 转后开放 501+ 巅峰层（层数无限 · 每周轮换词缀）。</li>
           <li><b>战斗姿态</b>：队员交易台切换「满仓突击 / 攻守均衡 / 风控守势」，分别对应进攻、均衡与回撤控制。</li>
           <li><b>阵型与羁绊</b>：均衡阵 / 锋矢阵（前 2 位主攻）/ 铁桶阵；同职业、三职业以上、满编（+1 声望）、同板块跨队员共振。</li>
           <li><b>套装与热点</b>：单人持有同板块 ≥2 只 / ≥3 只套装；金十快讯识别的热点板块命中持仓，点快讯里的 🔥 板块标签可直接筛选股票池。</li>
@@ -2947,7 +2971,7 @@
         </ul>
       </div>
       <div class="codex-section"><h3>七、成就墙</h3>
-        <div class="ach-grid">${D.ACHIEVEMENTS.map(a => {
+        <div class="ach-grid">${ALL_ACHIEVEMENTS.map(a => {
           const got = E.loadMeta().achievements.includes(a.id);
           return `<div class="ach ${got ? '' : 'locked'}"><b>${got ? '🏅' : '🔒'} ${esc(a.name)}</b>${esc(a.desc)}</div>`;
         }).join('')}</div>
@@ -3632,6 +3656,14 @@
       else if (act === 'toggle-mute') { toggleMuted(); return; }
       else if (act === 'toggle-lang') { toggleLang(); return; }
       else if (act === 'export-hall') { exportHallCard(state); return; }
+      else if (act === 'share-trial-card') {
+        // v4.2 历练分享卡（share.js Canvas 1024×576 → PNG）
+        const GS = root.GameShare;
+        if (!GS || typeof GS.downloadTrialCard !== 'function') { toast('分享卡组件未加载'); return; }
+        toast('📸 正在生成历练分享卡…');
+        GS.downloadTrialCard(state).then(name => toast('📸 已导出 ' + name)).catch(e => toast('分享卡生成失败：' + (e.message || e)));
+        return;
+      }
       else if (act === 'open-hall') { renderHallModal(state); return; }
       else if (act === 'close-hall') { const m = document.getElementById('hall-modal'); if (m) m.classList.add('hidden'); return; }
       else if (act === 'open-replay') { openReplay(state); return; }

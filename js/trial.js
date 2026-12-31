@@ -122,6 +122,41 @@
     return D.PEAK_AFFIXES[hashStr('peak:' + weekKey) % D.PEAK_AFFIXES.length];
   }
 
+  // ===== 巅峰层（Phase 3）：通关 500 层 + 任一出战队员 5 转 → 开放 501+，层数无限 =====
+  function activeOf(state) {
+    return ((state && state.members) || []).filter(m => m.active && m.status === 'active');
+  }
+  function peakUnlocked(state) {
+    const t = state && state.trial;
+    if (!t || (t.bestFloor || 0) < C.maxFloor) return false;
+    return activeOf(state).some(m => ((m.trial && m.trial.jobTier) || 0) >= C.maxTier);
+  }
+  // 当前可选层上限：未开放巅峰 → 500；已开放 → Infinity
+  function floorCap(state) { return peakUnlocked(state) ? Infinity : C.maxFloor; }
+  function teamPower(state, bag) {
+    const b = bag || (state && state.trial && state.trial.bag) || [];
+    return activeOf(state).reduce((s, m) => s + powerOf(m, b), 0);
+  }
+  function summitDays(state) {
+    const t = state && state.trial;
+    if (!t || !t.startedAt || !t.summitAt) return 0;
+    return Math.max(1, Math.ceil((t.summitAt - t.startedAt) / 86400000));
+  }
+  // 名人堂「历练榜」数据（纯函数，ui.js 名人堂与分享卡共用）
+  function hallRecord(state) {
+    const t = (state && state.trial) || emptyState();
+    const s = t.stats || {};
+    return {
+      bestFloor: t.bestFloor || 0,
+      teamPower: state ? Math.round(teamPower(state)) : 0,
+      maxDps: s.maxDps || 0,
+      summitDays: state ? summitDays(state) : 0,
+      peakUnlocked: state ? peakUnlocked(state) : false,
+      kills: s.kills || 0,
+      bossKills: s.bossKills || 0
+    };
+  }
+
   // ===== 等级与经验 =====
   function xpNeed(level) {
     return Math.round(C.xpBase * Math.pow(Math.max(1, level), C.xpExp));
@@ -373,11 +408,12 @@
     const def = floorDef(floor);
     const base = enemyStats(floor, def.type);
     const affix = o.peakAffix || (floor > 500 ? peakAffix(o.weekKey || isoWeekKey()) : null);
+    const peakBoss = def.isPeak && def.type === 'boss'; // 巅峰层每 50 层的强化首领
     const allies = members.slice(0, 4).map((m, i) => makeUnit(m, 'ally', i, Object.assign(statsOf(m, bag), { scale: skillScale(m.level) })));
     const enemies = def.enemies.map((e, i) => {
       const st = {
-        atk: Math.round(base.atk * e.atkMul * (affix && affix.enemyAtkMul ? affix.enemyAtkMul : 1)),
-        hp: Math.round(base.hp * e.hpMul * (affix && affix.enemyHpMul ? affix.enemyHpMul : 1)),
+        atk: Math.round(base.atk * e.atkMul * (affix && affix.enemyAtkMul ? affix.enemyAtkMul : 1) * (peakBoss ? C.peakBossAtkMul : 1)),
+        hp: Math.round(base.hp * e.hpMul * (affix && affix.enemyHpMul ? affix.enemyHpMul : 1) * (peakBoss ? C.peakBossHpMul : 1)),
         dr: 0, critRate: 0.05, critDmg: 0.5, skillPct: 0, scale: 1
       };
       return makeUnit({ name: e.name }, 'enemy', i, st, { name: e.name, emoji: e.emoji, monsterId: e.id });
@@ -642,6 +678,8 @@
     const seed = o.seed != null ? o.seed : hashStr('settle:' + floor + ':' + trial.uid + ':' + (trial.stats.battles || 0));
     const rng = mulberry32(seed >>> 0);
     trial.stats.battles = (trial.stats.battles || 0) + 1;
+    const nowMs = o.now != null ? o.now : Date.now();
+    if (!trial.startedAt) trial.startedAt = nowMs; // 名人堂「登顶用时」起点：首场战斗结算
     // 图鉴点亮
     for (const e of floorDef(floor).enemies) {
       if (!trial.codex.includes(e.id)) trial.codex.push(e.id);
@@ -653,6 +691,7 @@
       return out;
     }
     trial.stats.wins = (trial.stats.wins || 0) + 1;
+    out.win = true;
     const firstClear = floor > (trial.bestFloor || 0) && floor <= (trial.bestFloor || 0) + 1;
     out.firstClear = firstClear;
     const type = floorType(floor);
@@ -675,6 +714,7 @@
       const coins = Math.round(perCoins * (1 + s.goldPct));
       const ups = grantXp(m, xp);
       if (m.trial) m.trial.bestDps = Math.max(m.trial.bestDps || 0, Math.round(maxDps / Math.max(1, members.length)));
+      if (!trial.summitAt && (m.level || 1) >= C.maxLevel) trial.summitAt = nowMs; // 首次有队员登顶 Lv500
       out.xp += xp; out.coins += coins;
       if (ups > 0) out.levelUps.push({ id: m.id, name: m.name, level: m.level, ups });
     }
@@ -1045,6 +1085,7 @@
       codex: [], bag: [], uid: 1001,
       avgClearSec: 0, streakRun: 0,
       selectedFloor: 1,
+      startedAt: 0, summitAt: 0,   // 登顶用时 = summitAt − startedAt（首场结算 → 首名队员 Lv500）
       stats: { kills: 0, bossKills: 0, maxDps: 0, totalXp: 0, totalCoins: 0, floorsCleared: 0, battles: 0, wins: 0 }
     };
     shopRoll(t, day);
@@ -1130,6 +1171,7 @@
   return {
     mulberry32, hashStr, localDateKey, isoWeekKey, clamp, pick,
     zoneOf, floorType, farmFloorOf, floorDef, enemyStats, peakAffix,
+    activeOf, peakUnlocked, floorCap, teamPower, summitDays, hallRecord,
     xpNeed, grantXp, attrPoints, attrSpent, attrAvailable, skillTierOf, skillScale,
     rarOf, slotDef, affixVal, enhanceMul, itemName, mainStats, itemPower,
     makeItem, rollDrop, findItem, addItem, equipItem, unequip, autoEquipDrop, isEquippedBy, equippedUidSet,

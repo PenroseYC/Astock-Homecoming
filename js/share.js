@@ -193,9 +193,13 @@
   async function download(report, state) {
     const blob = await buildCard(report, state);
     if (!blob) throw new Error('浏览器不支持 Canvas 导出');
+    return saveBlob(blob, 'battlestock-report-' + (report.date || 'run') + '.png');
+  }
+
+  function saveBlob(blob, filename) {
     const a = document.createElement('a');
     a.href = URL.createObjectURL(blob);
-    a.download = 'battlestock-report-' + (report.date || 'run') + '.png';
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -203,5 +207,167 @@
     return a.download;
   }
 
-  return { buildCard, download, W, H };
+  // ===== 历练战绩分享卡（PLAN_Trial.md §5.6：1024×576，入口在历练面板顶部）=====
+  const TRIAL_QUIPS = [
+    '层高峰自远，连破不回头。',
+    '别人恐惧我贪婪，别人贪婪我连破。',
+    '净值有涨有跌，层数只升不降。',
+    '魔王会狂暴，韭菜会成长。',
+    'K线即人生，回本是归途。'
+  ];
+  const TRIAL_WATERMARK = 'Astock-Homecoming · 历练试炼塔';
+
+  /**
+   * 分享卡文案（纯函数，Node 可测；不依赖 Canvas）
+   * @param {object} state 当前游戏状态
+   * @param {object} [deps]  { Trial: TrialEngine, Engine: BattleStock, seed } 便于测试注入，默认取 globalThis
+   */
+  function trialCardData(state, deps) {
+    const d = deps || {};
+    const T = d.Trial || globalThis.TrialEngine || root.TrialEngine;
+    const E = d.Engine || globalThis.BattleStock || root.BattleStock;
+    const t = (state && state.trial) || {};
+    const floor = t.bestFloor || 0;
+    const members = T ? T.activeOf(state || {}) : [];
+    const bag = t.bag || [];
+    const TD = d.TrialData || globalThis.TrialData || root.TrialData || {};
+    const tierName = m => {
+      const tier = (m.trial && m.trial.jobTier) || 0;
+      const j = (TD.JOB_TIERS || []).find(x => x.tier === tier);
+      return j ? j.name + '（' + tier + ' 转）' : '未转职';
+    };
+    const clsName = m => (E && E.classById ? (E.classById(m.classId) || {}).name : '') || '';
+    const titleName = m => (E && E.titleOf ? (E.titleOf(m) || {}).name : '') || '';
+    const lead = members.slice().sort((a, b) => (b.level || 1) - (a.level || 1))[0] || null;
+    const leadTitle = lead && E && E.titleOf ? (E.titleOf(lead) || {}) : {};
+    const rec = T && T.hallRecord ? T.hallRecord(state || {}) : {};
+    const quips = TRIAL_QUIPS.concat(leadTitle.quote ? [leadTitle.quote] : []);
+    const seed = d.seed != null ? d.seed : Math.floor(Math.random() * quips.length);
+    return {
+      zoneName: floor > 0 && T ? T.zoneOf(floor).name : '试炼塔',
+      bestFloor: floor,
+      isPeak: floor > 500,
+      peakAffix: floor > 500 && T ? T.peakAffix(T.isoWeekKey()) : null,
+      teamPower: rec.teamPower || 0,
+      maxDps: rec.maxDps || 0,
+      summitDays: rec.summitDays || 0,
+      kills: rec.kills || 0,
+      bossKills: rec.bossKills || 0,
+      tier5Count: members.filter(m => ((m.trial && m.trial.jobTier) || 0) >= 5).length,
+      quip: quips[seed % quips.length],
+      members: members.slice(0, 4).map(m => ({
+        id: m.id, name: m.name, classId: m.classId, level: m.level || 1,
+        className: clsName(m), tier: tierName(m), title: titleName(m),
+        power: T && T.powerOf ? Math.round(T.powerOf(m, bag)) : 0
+      }))
+    };
+  }
+
+  /** 生成历练分享卡 PNG Blob */
+  async function buildTrialCard(state, deps) {
+    const data = trialCardData(state, deps);
+    const canvas = document.createElement('canvas');
+    canvas.width = W; canvas.height = H;
+    const ctx = canvas.getContext('2d');
+
+    // 背景：深蓝渐变 + 暗角 + 金色装饰线
+    const g = ctx.createLinearGradient(0, 0, 0, H);
+    g.addColorStop(0, BG_TOP); g.addColorStop(1, BG_BOT);
+    ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+    const vg = ctx.createRadialGradient(W / 2, H / 2, 120, W / 2, H / 2, W * 0.75);
+    vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(0,0,0,0.5)');
+    ctx.fillStyle = vg; ctx.fillRect(0, 0, W, H);
+
+    // 标题
+    ctx.fillStyle = GOLD;
+    ctx.font = 'bold 40px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'left';
+    ctx.fillText(data.isPeak ? '🏔️ 巅峰层战绩' : '⚔️ 历练战绩', 48, 76);
+    ctx.fillStyle = MUTED;
+    ctx.font = '20px "Microsoft YaHei", sans-serif';
+    ctx.fillText(esc(data.zoneName) + (data.isPeak ? ' · 层数无限' : '') + ' · 出战 ' + data.members.length + ' 人'
+      + (data.tier5Count ? ' · 登神 ×' + data.tier5Count : ''), 48, 106);
+
+    // 层数大字
+    ctx.fillStyle = INK;
+    ctx.font = 'bold 96px Consolas, "Microsoft YaHei", monospace';
+    ctx.fillText(data.isPeak ? '第 ' + data.bestFloor + ' 层' : '最高第 ' + data.bestFloor + ' 层', 48, 220);
+    ctx.fillStyle = GOLD;
+    ctx.font = 'bold 22px "Microsoft YaHei", sans-serif';
+    ctx.fillText(data.isPeak && data.peakAffix ? '🌀 本周词缀「' + data.peakAffix.name + '」：' + data.peakAffix.desc : '试炼塔 · 已通关层数', 50, 258);
+
+    // 右侧统计卡
+    const stats = [
+      ['最高战力', fmtInt(data.teamPower)],
+      ['最高秒伤', fmtInt(data.maxDps)],
+      ['登顶用时', data.summitDays ? data.summitDays + ' 天' : '—'],
+      ['累计击杀', fmtInt(data.kills) + '（首领 ' + fmtInt(data.bossKills) + '）']
+    ];
+    const sx = 560, sy = 150, sw = 416, sh = 34;
+    stats.forEach((row, i) => {
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      roundRect(ctx, sx, sy + i * (sh + 8), sw, sh, 8); ctx.fill();
+      ctx.fillStyle = MUTED; ctx.font = '16px "Microsoft YaHei", sans-serif';
+      ctx.fillText(row[0], sx + 14, sy + i * (sh + 8) + 23);
+      ctx.fillStyle = INK; ctx.font = 'bold 18px Consolas, "Microsoft YaHei", monospace';
+      ctx.textAlign = 'right';
+      ctx.fillText(row[1], sx + sw - 14, sy + i * (sh + 8) + 23);
+      ctx.textAlign = 'left';
+    });
+
+    // 金句
+    ctx.fillStyle = 'rgba(242,182,61,0.9)';
+    ctx.font = 'italic 22px "Microsoft YaHei", sans-serif';
+    ctx.fillText('「' + data.quip + '」', 48, 320);
+
+    // 出战队员卡（转职 · 等级 · 称号）
+    const my = 372, mw = 220, mh = 128, gap = 16;
+    for (let i = 0; i < data.members.length; i++) {
+      const m = data.members[i];
+      const x = 48 + i * (mw + gap);
+      ctx.fillStyle = 'rgba(255,255,255,0.05)';
+      roundRect(ctx, x, my, mw, mh, 12); ctx.fill();
+      ctx.strokeStyle = 'rgba(242,182,61,0.35)'; ctx.lineWidth = 1.5;
+      roundRect(ctx, x, my, mw, mh, 12); ctx.stroke();
+      const src = portraitSrc('class', m.classId);
+      const img = src ? await loadImage(src) : null;
+      if (img) ctx.drawImage(img, x + 10, my + 12, mh - 24, mh - 24);
+      ctx.fillStyle = INK; ctx.font = 'bold 18px "Microsoft YaHei", sans-serif';
+      ctx.fillText(clip(ctx, m.name, mw - 90), x + mh - 6, my + 30);
+      ctx.fillStyle = GOLD; ctx.font = '15px "Microsoft YaHei", sans-serif';
+      ctx.fillText('Lv.' + m.level + ' · ' + m.tier, x + mh - 6, my + 54);
+      ctx.fillStyle = MUTED; ctx.font = '13px "Microsoft YaHei", sans-serif';
+      ctx.fillText(clip(ctx, m.className + (m.title ? ' · ' + m.title : ''), mw - 90), x + mh - 6, my + 76);
+      ctx.fillStyle = INK; ctx.font = 'bold 16px Consolas, monospace';
+      ctx.fillText('战力 ' + fmtInt(m.power), x + mh - 6, my + 104);
+    }
+
+    // 底部水印
+    ctx.fillStyle = 'rgba(245,234,208,0.55)';
+    ctx.font = '15px "Microsoft YaHei", sans-serif';
+    ctx.textAlign = 'right';
+    ctx.fillText(TRIAL_WATERMARK + ' · github.com/Astock-Homecoming/battlestock', W - 48, H - 44);
+    ctx.textAlign = 'left';
+    ctx.fillText('仅供娱乐 · 不构成投资建议', 48, H - 44);
+
+    return await new Promise(res => canvas.toBlob(res, 'image/png'));
+  }
+
+  function fmtInt(n) { return Number(n || 0).toLocaleString('en-US'); }
+  function clip(ctx, text, maxW) {
+    const s = String(text == null ? '' : text);
+    if (ctx.measureText(s).width <= maxW) return s;
+    let out = s;
+    while (out.length > 1 && ctx.measureText(out + '…').width > maxW) out = out.slice(0, -1);
+    return out + '…';
+  }
+
+  /** 下载历练分享卡 */
+  async function downloadTrialCard(state, deps) {
+    const blob = await buildTrialCard(state, deps);
+    if (!blob) throw new Error('浏览器不支持 Canvas 导出');
+    return saveBlob(blob, 'battlestock-trial-floor' + ((state && state.trial && state.trial.bestFloor) || 0) + '.png');
+  }
+
+  return { buildCard, download, W, H, trialCardData, buildTrialCard, downloadTrialCard, TRIAL_QUIPS };
 });

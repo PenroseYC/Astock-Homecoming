@@ -204,19 +204,20 @@
   ];
   const SHOP_SIZE = 3;
 
-  // ===== 推荐战力（每 50 层一档，档内几何插值；由标准玩家战力曲线标定）=====
+  // ===== 推荐战力（每 50 层一档，档内几何插值）=====
+  // v4.2 重标定：取标准玩家（trial.test.js §13 模拟器）首次通关该层时的队伍战力；501+ 巅峰层沿用末档。
   const REC_POWER = [
-    { l: 1, power: 400 },
-    { l: 50, power: 8000 },
-    { l: 100, power: 30000 },
-    { l: 150, power: 65000 },
-    { l: 200, power: 120000 },
-    { l: 250, power: 200000 },
-    { l: 300, power: 300000 },
-    { l: 350, power: 460000 },
-    { l: 400, power: 650000 },
-    { l: 450, power: 900000 },
-    { l: 500, power: 1200000 }
+    { l: 1, power: 2400 },
+    { l: 50, power: 56000 },
+    { l: 100, power: 150000 },
+    { l: 150, power: 280000 },
+    { l: 200, power: 360000 },
+    { l: 250, power: 620000 },
+    { l: 300, power: 720000 },
+    { l: 350, power: 920000 },
+    { l: 400, power: 1700000 },
+    { l: 450, power: 2200000 },
+    { l: 500, power: 2650000 }
   ];
 
   // ===== 巅峰层词缀（Phase 3：501+ 每周轮换 1 条，种子 = ISO 周）=====
@@ -236,14 +237,18 @@
   ];
 
   // ===== 配置常量 =====
-  // 标定（v4.1.0，模拟器守门：tests/trial.test.js 节奏模拟器 ±30%）
-  // - 敌人 HP 按 L^1.25、ATK 按 L^1.05 增长，与标准玩家战力曲线（属性点+装备强化）同阶，
-  //   普通层战力/敌血比 ≈ 1.5~2.5，30~50 回合内可解；
-  // - 击杀经验 xpKill=60 → 28 天模拟 Lv≥480；xpNeed 曲线保持 12×lv^2.2。
+  // 标定（v4.2.0，模拟器守门：tests/trial.test.js §13，目标 PLAN §4.2「对应天」列，G3「约 28 天登顶」）
+  // - v4.1.0 的标定是在模拟器把每场胜利当失败的 bug 下做的（settleBattle().win 恒 false、不加点不转职），
+  //   修正后的标准玩家 2.3 天就 Lv500 + 500 层全通；v4.2 按 §10.2「只调系数」重标：
+  // - 敌人 HP 按 L^1.56、ATK 按 L^1.10 增长：首日前 10 层 1~8 回合、20~30 层 12~22 回合，全程零 60 回合超时；
+  //   500 层约第 13 天到顶，之后在顶层挂机练级，Lv500 + 5 转约第 27 天（→ 开放巅峰层）；
+  // - xpNeed(lv) = round(18 × lv^2.2)、xpKill=38：Lv100/200/300/400 分别落在第 1/5/10/18 天（±8%）。
   const TRIAL_CFG = {
     maxLevel: 500,
     maxTier: 5,
-    maxFloor: 500,
+    maxFloor: 500,              // 主塔封顶；通关 500 层 + 任一出战队员 5 转 → 开放 501+ 巅峰层（层数无限）
+    peakBossHpMul: 1.5,         // 巅峰层每 50 层的「强化首领」：在首领倍率之上再乘
+    peakBossAtkMul: 1.15,
     maxBag: 50,
     maxCodex: 30,
     offlineMaxSec: 43200,      // 12 小时封顶
@@ -251,10 +256,10 @@
     battleTimeoutRounds: 60,   // 60 回合超时判负
     tickMs: 1000,              // 1 回合 = 1 秒基准
     battleSaveMs: 30000,       // 战斗中每 30s 落盘
-    // 经验：xpNeed(lv) = round(12 × lv^2.2)
-    xpBase: 12,
+    // 经验：xpNeed(lv) = round(18 × lv^2.2)
+    xpBase: 18,
     xpExp: 2.2,
-    xpKill: 60,                // 普通怪击杀经验 = round(xpKill × L)，每人分得
+    xpKill: 38,                // 普通怪击杀经验 = round(xpKill × L)，每人分得
     xpEliteMul: 5,
     xpBossMul: 40,
     // 金币：coins = round(5 × L^1.3)
@@ -262,9 +267,9 @@
     coinExp: 1.3,
     // 敌人数值基线
     enemyHpBase: 160,
-    enemyHpExp: 1.25,
+    enemyHpExp: 1.56,
     enemyAtkBase: 22,
-    enemyAtkExp: 1.05,
+    enemyAtkExp: 1.10,
     eliteHpMul: 5,
     eliteAtkMul: 1.4,
     bossHpMul: 10,

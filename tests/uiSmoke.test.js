@@ -111,6 +111,8 @@ require('../js/share.js');
 require('../js/sfx.js');
 require('../js/i18n.js');
 require('../js/engine.js');
+require('../js/trialData.js');
+require('../js/trial.js');
 require('../js/ui.js');
 
 const D = global.GameData;
@@ -199,7 +201,19 @@ function renderNoThrow(st, label) {
     'listeners=' + nPortfolio);
 
   await fireClick({ 'data-act': 'open-hall' });
-  ok(el('hall-body').innerHTML.length > 0, '名人堂弹窗渲染有内容');
+  const hallHtml = el('hall-body').innerHTML;
+  ok(hallHtml.length > 0, '名人堂弹窗渲染有内容');
+  // v4.2：名人堂「历练榜」+ 导出历练卡入口
+  ok(/历练榜/.test(hallHtml) && /最高层/.test(hallHtml) && /最高战力/.test(hallHtml) && /最高秒伤/.test(hallHtml) && /登顶用时/.test(hallHtml),
+    '名人堂含历练榜四项（最高层/最高战力/最高秒伤/登顶用时）', hallHtml.slice(0, 120));
+  ok(/share-trial-card/.test(hallHtml), '名人堂含「导出历练卡」入口');
+  // v4.2：成就墙并入 5 个历练成就；talent_master 文案改为历练口径
+  const codex = UI.codexHTML();
+  ok(/初入试炼/.test(codex) && /连破好手/.test(codex) && /登顶英雄/.test(codex) && /斩获紫装/.test(codex) && /传说降临/.test(codex),
+    '成就墙包含 5 个历练成就');
+  ok(!/单项天赋升至满级/.test(codex) && /属性点满 150/.test(codex), '专精满点文案改为「属性点满 150」');
+  ok(!/结算获得经验|每 5 级 1 天赋点/.test(codex), '玩法说明不再出现「结算获得经验 / 天赋点」旧文案');
+  ok(/巅峰层/.test(codex), '玩法说明提及巅峰层');
 
   await fireClick({ 'data-act': 'import-snapshot' });
   ok(el('snapshot-body').innerHTML.length > 0, '存档弹窗渲染有内容');

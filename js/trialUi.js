@@ -34,6 +34,7 @@
   let tab = 'battle';       // 当前页签
   let floorCursor = 1;      // 选层器光标（≤ bestFloor+1）
   let lastOffline = null;   // 待展示的离线战报
+  let attrMemberId = null;  // 属性页当前选中的队员（加点/洗点/转职按人操作，默认第 1 名出战队员）
 
   const $ = id => document.getElementById(id);
 
@@ -56,9 +57,9 @@
     // 离线结算（boot/打开面板/回前台/极速挂机前统一走这里）
     const off = Trial.settleOffline(state, Date.now());
     if (off && !off.silent) lastOffline = off;
-    // 光标默认落在当前模式的自然目标：连破开 → bestFloor+1；关 → 挂机层
+    // 光标默认落在当前模式的自然目标：连破开 → bestFloor+1（上限随巅峰层开放）；关 → 挂机层
     floorCursor = state.trial.autoBreak
-      ? Math.min((state.trial.bestFloor || 0) + 1, D.TRIAL_CFG.maxFloor)
+      ? Math.min((state.trial.bestFloor || 0) + 1, Trial.floorCap(state))
       : (Trial.farmFloorOf(state.trial.bestFloor) || 1);
     renderPanel();
     // 离线战报（轻弹窗）
@@ -87,6 +88,10 @@
   function powerColor(pct) { return pct >= D.TRIAL_CFG.powerGreenPct ? 'good' : (pct >= D.TRIAL_CFG.powerRedPct ? '' : 'bad'); }
   function itemIcon(slot) { return (D.SLOTS.find(s => s.id === slot) || {}).icon || '⚔️'; }
   function membersOf(state) { return E.activeMembers(state); }
+  function attrMember(state) {
+    const members = membersOf(state);
+    return members.find(m => m.id === attrMemberId) || members[0] || null;
+  }
   function fightFloor(state) { return floorCursor || 1; }
 
   // ===== 面板骨架 =====
@@ -121,6 +126,7 @@
               <span title="图纸">📐 ${fmt(t.blueprints)}</span>
               <span title="试炼币">🪙 ${fmt(t.trialCoin)}</span>
             </div>
+            <button class="btn btn-small" data-trial="share" id="trial-share" title="生成 1024×576 历练战绩分享卡（PNG）">📸 分享</button>
             <button class="btn btn-small" data-trial="close">✕</button>
           </div>
           <div class="trial-tabs">${tabs.map(([k, label]) =>
@@ -157,14 +163,23 @@
       return `<div class="trial-empty">先在花名册「派上阵打魔王」，再来试炼塔吧！</div>`;
     }
     const isBoss = fdef.type === 'boss', isElite = fdef.type === 'elite';
+    const isPeak = !!fdef.isPeak;
+    const affix = isPeak ? Trial.peakAffix(Trial.isoWeekKey()) : null;
+    // 巅峰层开放提示：已通关 500 层但还没人 5 转
+    const peakLocked = (state.trial.bestFloor || 0) >= D.TRIAL_CFG.maxFloor && !Trial.peakUnlocked(state);
+    const tag = isPeak
+      ? (isBoss ? '👹 强化首领' : '🏔️ 第 ' + fdef.floor + ' 层 · 巅峰')
+      : (isBoss ? '👹 首领' : isElite ? '🗿 层主' : '👾 第 ' + fdef.floor + ' 层');
     return `
-      <div class="trial-stage ${isBoss ? 'stage-boss' : ''}" style="border-color:${fdef.zone.color}">
+      <div class="trial-stage ${isBoss ? 'stage-boss' : ''} ${isPeak ? 'stage-peak' : ''}" style="border-color:${fdef.zone.color};--trial-bg:url('assets/trial/bg_zone${fdef.zone.zoneId}.png')">
         <div class="trial-stage-head">
-          <span class="trial-floor-tag">${isBoss ? '👹 首领' : isElite ? '🗿 层主' : '👾 第 ' + fdef.floor + ' 层'} · ${esc(fdef.name)}</span>
-          <span class="muted">${esc(fdef.zone.name)} · 推荐战力 ${fmt(rec)}</span>
+          <span class="trial-floor-tag">${tag} · ${esc(fdef.name)}</span>
+          <span class="muted">${esc(fdef.zone.name)}${isPeak ? ' · 巅峰层' : ''} · 推荐战力 ${fmt(rec)}</span>
           <span class="tag ${powerColor(pct)}">我方战力 ${fmt(members.reduce((s, m) => s + Trial.powerOf(m, state.trial.bag), 0))}（${pct}%）</span>
         </div>
-        <div class="trial-enemies" id="trial-enemies">${fdef.enemies.map((e, i) => enemyCardHTML(e, i, fdef, isBoss || isElite)).join('')}</div>
+        ${affix ? `<div class="trial-affix" title="巅峰层每周轮换 1 条词缀（ISO 周种子，全服一致）">🌀 本周词缀「${esc(affix.name)}」：${esc(affix.desc)}${isBoss ? ' · 强化首领 ×' + D.TRIAL_CFG.peakBossHpMul : ''}</div>` : ''}
+        ${peakLocked ? `<div class="trial-affix trial-affix-lock">🔒 主塔 500 层已通：让任一出战队员转职「登神」（Lv500 · 5 转）即可开放巅峰层 501+（层数无限 · 每周词缀）</div>` : ''}
+        <div class="trial-enemies" id="trial-enemies">${fdef.enemies.map((e, i) => enemyCardHTML(e, i, fdef, isBoss || isElite, affix)).join('')}</div>
         <div class="trial-vs">VS</div>
         <div class="trial-allies">${members.map((m, i) => allyCardHTML(state, m, i)).join('')}</div>
       </div>
@@ -177,8 +192,15 @@
         <button class="btn btn-small" data-trial="farm-toggle">${state.trial.autoBreak ? '🔄 自动连破：开' : '⏸ 自动连破：关'}</button>
       </div>`;
   }
-  function enemyCardHTML(e, i, fdef, big) {
-    const hp = Math.round(Trial.enemyStats(fdef.floor, fdef.type).hp * (e.hpMul || 1));
+  // 敌方展示血量：与 createBattle 同口径（词缀 + 巅峰首领强化），首拍前就是准数
+  function enemyHp(fdef, e, affix) {
+    const base = Trial.enemyStats(fdef.floor, fdef.type).hp * (e.hpMul || 1);
+    const aff = affix && affix.enemyHpMul ? affix.enemyHpMul : 1;
+    const peak = fdef.isPeak && fdef.type === 'boss' ? D.TRIAL_CFG.peakBossHpMul : 1;
+    return Math.round(base * aff * peak);
+  }
+  function enemyCardHTML(e, i, fdef, big, affix) {
+    const hp = enemyHp(fdef, e, affix);
     return `<div class="trial-unit enemy ${big ? 'big' : ''}" id="trial-enemy-${i}" style="border-color:${fdef.zone.color}">
       <div class="tu-face">${trialImg(fdef, e)}<span class="tu-emoji">${e.emoji}</span></div>
       <div class="tu-info"><b>${esc(e.name)}</b>
@@ -285,13 +307,18 @@
   function attrTabHTML(state) {
     const members = membersOf(state);
     if (!members.length) return '<div class="trial-empty">没有出战队员</div>';
-    const m = members[0];
+    const m = attrMember(state);
     const tr = m.trial || Trial.emptyMember();
     const avail = Trial.attrAvailable(m);
     const s = Trial.statsOf(m, state.trial.bag);
     const tier = tr.jobTier ? D.JOB_TIERS.find(j => j.tier === tr.jobTier) : null;
     const next = D.JOB_TIERS.find(j => j.tier === (tr.jobTier || 0) + 1);
     return `
+      <div class="trial-members">${members.map(x => {
+        const free = Trial.attrAvailable(x);
+        const xt = x.trial && x.trial.jobTier ? (D.JOB_TIERS.find(j => j.tier === x.trial.jobTier) || {}).name : '未转职';
+        return `<button class="trial-tab member ${x.id === m.id ? 'active' : ''}" data-trial="attr-member" data-id="${x.id}">${esc(x.name)} · Lv.${x.level || 1} · ${esc(xt)}${free > 0 ? ' <span class="tag good">+' + free + ' 点</span>' : ''}</button>`;
+      }).join('')}</div>
       <div class="trial-attr-grid">
         <div>
           <h3>${esc(m.name)} · ${tier ? esc(tier.name) : '未转职'} · Lv.${m.level || 1}</h3>
@@ -406,6 +433,16 @@
     const t = state.trial;
     switch (act) {
       case 'close': close(); return;
+      case 'share': {
+        // 试炼战绩分享卡（share.js，Canvas 1024×576 → PNG 下载）
+        const GS = typeof globalThis !== 'undefined' && globalThis.GameShare;
+        if (!GS || typeof GS.downloadTrialCard !== 'function') { ctx.toast('分享卡组件未加载'); return; }
+        ctx.toast('📸 正在生成历练分享卡…');
+        GS.downloadTrialCard(state)
+          .then(name => ctx.toast('📸 已导出 ' + name))
+          .catch(e => ctx.toast('分享卡生成失败：' + (e.message || e)));
+        return;
+      }
       case 'tab': {
         const next = el.getAttribute('data-tab');
         if (next === tab) return;
@@ -426,7 +463,7 @@
         // 模式开关（§5.2）：开 → 冲 bestFloor+1；关 → 挂机层。进行中的战斗打完再按新模式决定下一场
         t.autoBreak = !t.autoBreak;
         floorCursor = t.autoBreak
-          ? Math.min((t.bestFloor || 0) + 1, D.TRIAL_CFG.maxFloor)
+          ? Math.min((t.bestFloor || 0) + 1, Trial.floorCap(state))
           : (Trial.farmFloorOf(t.bestFloor) || 1);
         ctx.onChange(); renderPanel();
         return;
@@ -518,19 +555,25 @@
         ctx.toast(r.msg); ctx.onChange(); renderPanel();
         return;
       }
+      case 'attr-member': {
+        // 属性页切换队员：每名出战队员各自加点 / 洗点 / 转职
+        attrMemberId = el.getAttribute('data-id');
+        renderPanel();
+        return;
+      }
       case 'attr-plus': case 'attr-minus': {
-        const members = membersOf(state);
-        if (!members.length) return;
+        const m = attrMember(state);
+        if (!m) return;
         const key = el.getAttribute('data-key');
-        const r = Trial.allocAttr(members[0], key, act === 'attr-plus' ? 1 : -1);
+        const r = Trial.allocAttr(m, key, act === 'attr-plus' ? 1 : -1);
         if (!r.ok) ctx.toast(r.msg);
         ctx.onChange(); renderPanel();
         return;
       }
       case 'respec': {
-        const members = membersOf(state);
-        if (!members.length) return;
-        const r = Trial.respec(members[0], t);
+        const m = attrMember(state);
+        if (!m) return;
+        const r = Trial.respec(m, t);
         ctx.toast(r.msg); if (r.ok) ctx.sfx('click');
         ctx.onChange(); renderPanel();
         return;
@@ -630,7 +673,7 @@
     if (!battle) { st.textContent = '准备就绪'; return; }
     const t = ctx.getState().trial;
     const best = t.bestFloor || 0;
-    const isPush = !!t.autoBreak && battle.floor === best + 1 && battle.floor <= D.TRIAL_CFG.maxFloor;
+    const isPush = !!t.autoBreak && battle.floor === best + 1 && battle.floor <= Trial.floorCap(ctx.getState());
     const isFarm = battle.floor === (Trial.farmFloorOf(best) || 1);
     const label = isPush ? '连破 ×' + ((t.streakRun || 0) + 1) + ' · 第 ' : isFarm ? '挂机中 · 第 ' : '战斗中 · 第 ';
     const sec = Math.max(0, Math.round((Date.now() - (battle.t0 || Date.now())) / 1000));
@@ -657,7 +700,8 @@
     const res = battle.result;
     // avgClearSec EMA / 首通入账 / streakRun / autoBreak 关闭 / 成就判定 均由 settleBattle 完成
     const best = t.bestFloor || 0;
-    const frontier = Math.min(best + 1, D.TRIAL_CFG.maxFloor);
+    const cap = Trial.floorCap(state); // 巅峰层开放后无上限
+    const frontier = Math.min(best + 1, cap);
     const farm = Trial.farmFloorOf(best) || 1;
     const settleIdle = cursor => { battle = null; floorCursor = cursor || floor; renderPanel(); };
     if (!won) {
@@ -684,7 +728,7 @@
       + (res.levelUps.length ? ' · 🎖️ ' + res.levelUps.map(u => u.name + '→Lv.' + u.level).join('、') : '')
       + (achNames.length ? ' · 🏅 成就解锁：' + achNames.join('、') : ''));
     // 胜：自动连破且首通 → 立刻打下一层；正在挂机层 → 无限循环刷；其余（手选的旧层）打一场即停
-    if (t.autoBreak && res.firstClear && best < D.TRIAL_CFG.maxFloor) { nextBattle(frontier); return; }
+    if (t.autoBreak && res.firstClear && best < cap) { nextBattle(frontier); return; }
     if (floor === farm) { nextBattle(farm); return; }
     settleIdle();
   }
