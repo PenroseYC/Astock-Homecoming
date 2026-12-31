@@ -2023,6 +2023,80 @@
   }
 
   /**
+   * v2.9 魔王阶段日程（B6）：按近 5 个结算日的平均每日输出，推演未来 N 个结算日
+   * 各值守魔王的血量路径与阶段切换点（狂暴/终局），并按阶段倍率预告承伤趋势。
+   * 全部为估算值（近期均值线性外推，实际取决于真实行情），UI 必须如实标注「估算」。
+   * @returns {{ days, basedOnDays, bosses: [{bid,name,mechanicDesc,hpNow,maxHp,avgDmg,phaseNow,path}] }}
+   */
+  function bossSkillCalendar(state, days) {
+    days = Math.max(1, Math.min(10, Math.round(Number(days) || 5)));
+    const hist = (state.history || []).slice(-5);
+    // 与 settleDay.bossPhase 同一套阈值与倍率（earlyRage 魔王狂暴更早：60%/30%）
+    const phaseOf = (hp, maxHp, mechanic) => {
+      const r = maxHp > 0 ? hp / maxHp : 0;
+      const enrageAt = mechanic === 'earlyRage' ? 0.60 : 0.50;
+      const finalAt = mechanic === 'earlyRage' ? 0.30 : 0.25;
+      if (r <= finalAt) return { id: 'final', name: '终局形态', dmg: 1.15, taken: 1.35 };
+      if (r <= enrageAt) return { id: 'enraged', name: '狂暴阶段', dmg: 1.08, taken: 1.20 };
+      return { id: 'normal', name: '常规阶段', dmg: 1, taken: 1 };
+    };
+    const out = [];
+    for (const bid of (state.activeBosses || [])) {
+      const b = D.BOSSES.find(x => x.id === bid);
+      const boss = state.bosses[bid];
+      if (!b || !boss || !boss.maxHp) continue;
+      const mech = b.mechanic || '';
+      // 近 5 日平均每日对该魔王的输出（万）
+      let dmgSum = 0, dmgDays = 0;
+      for (const h of hist) {
+        const d = h.bossDamage && h.bossDamage[bid];
+        if (typeof d === 'number' && d > 0) { dmgSum += d; dmgDays++; }
+      }
+      const avgDmg = dmgDays ? dmgSum / dmgDays : 0;
+      // 近 5 日平均每日全员对该魔王的承伤（HP 点）
+      let hurtSum = 0, hurtDays = 0;
+      for (const h of hist) {
+        let dayHurt = 0;
+        for (const r of (h.rows || [])) {
+          const rec = r.vs && r.vs[bid];
+          if (rec && typeof rec.hpLoss === 'number') dayHurt += rec.hpLoss;
+        }
+        if (dayHurt > 0) { hurtSum += dayHurt; hurtDays++; }
+      }
+      const avgHurt = hurtDays ? hurtSum / hurtDays : 0;
+      const now = phaseOf(boss.hp, boss.maxHp, mech);
+      const path = [];
+      let hp = boss.hp;
+      let prevPhase = now.id;
+      for (let d = 1; d <= days; d++) {
+        hp = Math.max(0, hp - avgDmg);
+        const ph = phaseOf(hp, boss.maxHp, mech);
+        path.push({
+          day: d,
+          estHp: Math.round(hp * 10) / 10,
+          phase: ph.name,
+          phaseId: ph.id,
+          note: ph.id !== prevPhase
+            ? '⚠️ 预计 D+' + d + ' 进入' + ph.name + '（BOSS 输出 ×' + ph.dmg + ' · 队员承伤 ×' + ph.taken + '）'
+            : '',
+          estHurt: avgHurt ? Math.round(avgHurt * ph.taken * 10) / 10 : 0
+        });
+        prevPhase = ph.id;
+      }
+      out.push({
+        bid, name: b.name, mechanicDesc: b.mechanicDesc || '',
+        hpNow: Math.round(boss.hp * 10) / 10,
+        maxHp: boss.maxHp,
+        avgDmg: Math.round(avgDmg * 10) / 10,
+        avgHurt: Math.round(avgHurt * 10) / 10,
+        phaseNow: now.name,
+        path
+      });
+    }
+    return { days, basedOnDays: hist.length, bosses: out };
+  }
+
+  /**
    * 执行一次自动驾驶调仓：选股 → 规划 → 走真实 tradeBuy/tradeSell 落盘 → 存说明书。
    * 成交规则与手动交易完全一致（T+1、涨跌停、佣金、持仓只数上限）。
    */
@@ -2252,6 +2326,7 @@
     stockByCode, addCustomStock, syncCustomStocks, classById, bossById, tacticById, activeMembers,
     tradeBuyWithMeta, rarityOf, rarityAll, RARITY_TIERS,
     createReplay, replayBuy, replaySell, replayNav,
+    bossSkillCalendar,
     claimDailyLogin, localDateKey,
     // 军师自动驾驶
     ensureAutoPilot, autoPilotUniverse, setAutoPilot, autoPilotStatus,

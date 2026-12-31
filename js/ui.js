@@ -326,8 +326,28 @@
           ${idx ? `<span class="tag purple">今日结算基准 ${chgPct(idx.chgPct)}</span>` : ''}
           ${isWeekly ? '<span class="tag gold">轮换副本</span>' : ''}
         </div>
+        ${bossCalHTML(state, b.id)}
       </div>`;
     }).join('');
+  }
+
+  // v2.9 魔王阶段日程预告（估算值）：按近期均值外推血量路径与阶段切换点
+  function bossCalHTML(state, bid) {
+    if (!E.bossSkillCalendar) return '';
+    const cal = E.bossSkillCalendar(state, 5);
+    const b = (cal.bosses || []).find(x => x.bid === bid);
+    if (!b || !cal.basedOnDays) return '';
+    const cls = ph => ph === '终局形态' ? 'danger' : (ph === '狂暴阶段' ? 'warn' : '');
+    const items = b.path.map(p =>
+      `<span class="boss-cal-item ${cls(p.phase)}" title="预计剩余 ${p.estHp} 万 · 日均承伤约 ${p.estHurt} HP">
+        <b>D+${p.day}</b> ${p.estHp}万 ${p.phase}</span>`).join('');
+    const note = b.path.find(p => p.note);
+    return `<div class="boss-cal">
+      <div class="boss-cal-title">📅 阶段日程（按近 ${cal.basedOnDays} 日均值估算）</div>
+      <div class="boss-cal-items">${items}</div>
+      ${note ? `<div class="boss-cal-note">${esc(note.note)}</div>` : ''}
+      <div class="muted" style="font-size:10px;margin-top:3px">近 5 日日均输出 ${b.avgDmg} 万 · 阶段切换取决于真实行情，仅供提前调仓参考</div>
+    </div>`;
   }
 
   function fmtNewsTime(t) {
@@ -660,15 +680,23 @@
           </tr>`).join('') || '<tr><td colspan="6" class="empty-hint">暂无持仓</td></tr>'}</tbody>
         </table></div>
       </div>
-      <div class="codex-section"><h3>📜 最近交易流水（${a.tradesCount} 笔）</h3>
-        <div class="table-wrap" style="max-height:200px"><table>
+      <div class="codex-section"><h3>📜 交易流水（${a.tradesCount} 笔${tradeDayFilter ? ' · 筛选 ' + esc(tradeDayFilter) : ''}）</h3>
+        <div style="margin:0 0 6px;display:flex;gap:8px;align-items:center">
+          <span class="muted" style="font-size:11px">按交易日筛选：</span>
+          <select data-act="trade-day-filter" style="max-width:150px">
+            <option value="" ${tradeDayFilter === '' ? 'selected' : ''}>全部交易日</option>
+            ${[...new Set((state.trades || []).map(t => t.date))].sort().reverse().map(d =>
+              `<option value="${d}" ${tradeDayFilter === d ? 'selected' : ''}>${d}</option>`).join('')}
+          </select>
+        </div>
+        <div class="table-wrap" style="max-height:240px"><table>
           <thead><tr><th>交易日</th><th>队员</th><th>股票</th><th>方向</th><th>数量</th><th>成交价</th><th>费用</th></tr></thead>
-          <tbody>${(state.trades || []).slice(-12).reverse().map(t => `<tr>
+          <tbody>${(state.trades || []).filter(t => !tradeDayFilter || t.date === tradeDayFilter).slice(-30).reverse().map(t => `<tr>
             <td>${esc(t.date)}</td><td>${esc(t.memberName)}</td>
             <td>${esc(t.stockName)} <span class="code">${t.code}</span></td>
             <td class="${t.side === 'buy' ? 'pnl-up' : 'pnl-down'}">${t.side === 'buy' ? '买入' : '卖出'}</td>
             <td>${t.qty}</td><td>${t.price.toFixed(2)}</td><td>${t.fee.toFixed(2)}</td>
-          </tr>`).join('') || '<tr><td colspan="7" class="empty-hint">还没有交易记录</td></tr>'}</tbody>
+          </tr>`).join('') || '<tr><td colspan="7" class="empty-hint">该交易日还没有交易记录</td></tr>'}</tbody>
         </table></div>
       </div>
       <div class="codex-section"><h3>🎯 绩效归因（vs 对应指数）</h3>
@@ -2587,18 +2615,37 @@
       + filterBox + klineBox + form + list + marketHTML;
   }
 
-  function renderReportModal(state, report) {
+  // v2.9 战报回顾：回看历史结算明细。offset 从最新一条往前数（0 = 最近）。
+  let replayIdx = -1;
+  // v2.9 组合总览流水的交易日筛选（'' = 全部）
+  let tradeDayFilter = '';
+
+  function openReportReplay(state, offset) {
+    const hist = state.history || [];
+    if (!hist.length) { toast('还没有结算战报可回顾，先打完一个交易日吧'); return; }
+    replayIdx = Math.max(0, Math.min(offset == null ? 0 : offset, hist.length - 1));
+    // history[0] 是最新一条（settleDay push 后仍按时间顺序 append？统一取从末尾数）
+    const report = hist[hist.length - 1 - replayIdx];
+    renderReportModal(state, report, { replay: true, idx: replayIdx, total: hist.length });
+  }
+
+  function renderReportModal(state, report, opts) {
+    const o = opts || {};
     const modal = document.getElementById('report-modal');
     const title = document.getElementById('report-title');
     const body = document.getElementById('report-body');
     const foot = document.getElementById('report-foot');
     const terminal = state.phase === 'victory' || state.phase === 'defeat';
-    title.textContent = state.phase === 'victory'
-      ? '🏆 屠魔成功！A股大魔王倒下了'
-      : (state.phase === 'defeat' ? '☠️ 本场挑战失败' : '⚔️ ' + report.date + ' · 收盘战报');
+    title.textContent = o.replay
+      ? '📅 战报回顾 · ' + report.date + '（' + (o.idx + 1) + ' / ' + o.total + '）'
+      : (state.phase === 'victory'
+        ? '🏆 屠魔成功！A股大魔王倒下了'
+        : (state.phase === 'defeat' ? '☠️ 本场挑战失败' : '⚔️ ' + report.date + ' · 收盘战报'));
+    if (!o.replay) replayIdx = -1;
 
     // 军师自动驾驶贡献归因（只统计开启了托管的队员，避免污染手动交易为主的战报）
-    const attAll = E.autoPilotAttributionAll ? E.autoPilotAttributionAll(state) : null;
+    // 回放历史战报时不展示当前归因（数字属于「现在」，放进历史视图会误导）
+    const attAll = (!o.replay && E.autoPilotAttributionAll) ? E.autoPilotAttributionAll(state) : null;
     const attRow = attAll && attAll.enabledCount > 0 ? `<div class="ap-att" style="margin-top:8px">
         <div class="ap-att-item"><small>托管队员</small><b>${attAll.enabledCount} / ${attAll.activeCount}</b></div>
         <div class="ap-att-item"><small>自动驾驶合计</small><b class="${attAll.total >= 0 ? 'pnl-up' : 'pnl-down'}">${attAll.total >= 0 ? '+' : ''}${money(attAll.total)}</b></div>
@@ -2632,7 +2679,11 @@
       if (!b) return '';
       const bs = state.bosses[bid];
       const chg = repIndexChg[bid] != null ? repIndexChg[bid] : (bid === 'sse' ? report.sse : bid === 'star' ? report.star : 0);
-      return `<div class="index-card"><div><b>${esc(b.name)} · ${esc(b.fullName || b.indexCode)}</b><br><span class="muted">剩余 ${bs ? bs.hp.toFixed(1) : '—'} / ${bs ? bs.maxHp.toFixed(1) : '—'} 万</span></div>
+      // 回放历史战报时用报告里的战后血量（bossHpAfter），不显示「当前」血量误导回顾
+      const hpTxt = (o.replay && report.bossHpAfter && report.bossHpAfter[bid] != null)
+        ? '战后剩余 ' + Number(report.bossHpAfter[bid]).toFixed(1) + ' 万（历史值）'
+        : '剩余 ' + (bs ? bs.hp.toFixed(1) : '—') + ' / ' + (bs ? bs.maxHp.toFixed(1) : '—') + ' 万';
+      return `<div class="index-card"><div><b>${esc(b.name)} · ${esc(b.fullName || b.indexCode)}</b><br><span class="muted">${hpTxt}</span></div>
         <div class="big ${chg >= 0 ? 'pnl-up' : 'pnl-down'}">${chgPct(chg * 100)}</div></div>`;
     }).join('');
     // 队员表格列也按本周魔王动态生成
@@ -2687,11 +2738,15 @@
         <span class="muted" id="share-card-status" style="font-size:11px;margin-left:8px"></span>
       </div>`;
 
-    foot.innerHTML = terminal
-      ? (state.phase === 'victory'
-        ? `<button class="btn btn-primary" data-act="new-run">开启第 ${state.chapter + 1} 周目 →</button>`
-        : `<button class="btn btn-danger" data-act="restart-run">重打本周目 ↺</button>`)
-      : `<button class="btn btn-primary" data-act="next-day">进入下一交易日 →</button>`;
+    foot.innerHTML = o.replay
+      ? `<button class="btn btn-small" data-act="replay-prev" ${o.idx >= o.total - 1 ? 'disabled' : ''}>◀ 更早一天</button>
+         <button class="btn btn-small" data-act="replay-close">关闭回顾</button>
+         <button class="btn btn-small" data-act="replay-next" ${o.idx <= 0 ? 'disabled' : ''}>更近一天 ▶</button>`
+      : (terminal
+        ? (state.phase === 'victory'
+          ? `<button class="btn btn-primary" data-act="new-run">开启第 ${state.chapter + 1} 周目 →</button>`
+          : `<button class="btn btn-danger" data-act="restart-run">重打本周目 ↺</button>`)
+        : `<button class="btn btn-primary" data-act="next-day">进入下一交易日 →</button>`);
     modal.classList.remove('hidden');
   }
 
@@ -3352,6 +3407,14 @@
         return;
       }
       else if (act === 'tactic') { res = E.chooseTactic(state, id); }
+      // ===== v2.9 战报回顾 =====
+      if (act === 'report-replay') { openReportReplay(state); return; }
+      if (act === 'replay-close') {
+        document.getElementById('report-modal').classList.add('hidden');
+        return;
+      }
+      if (act === 'replay-prev') { openReportReplay(state, replayIdx + 1); return; }
+      if (act === 'replay-next') { openReportReplay(state, replayIdx - 1); return; }
       else if (act === 'settle') {
         // 军师自动驾驶：结算前先按目标权重重平衡（盘前下单，结算按收盘价计账）
         const apDue = state.phase === 'trade' ? await runDueAutoPilots(state) : null;
@@ -3547,6 +3610,10 @@
         if (key === 'minScore') scoutFilters.minScore = Number(ev.target.value) || 0;
         else if (key) scoutFilters[key] = ev.target.value;
         renderScout();
+      } else if (ev.target.getAttribute && ev.target.getAttribute('data-act') === 'trade-day-filter') {
+        // v2.9 组合总览流水按交易日筛选
+        tradeDayFilter = ev.target.value || '';
+        renderPortfolioModal(state);
       } else if (ev.target.id === 'curve-member') {
         curveView = 'member:' + ev.target.value;
         renderPortfolioModal(state);
