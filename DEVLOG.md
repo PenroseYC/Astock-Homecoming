@@ -690,7 +690,9 @@
 - 触发挂载在 render 尾部，独立签名 `lastBubbleSig`：**每轮行情快照都弹（含首次加载与休市时段）**，签名不变不重弹；与 triggerReactions（动画，仅价格变化）互补。
 - 气泡形态：数字为主体（+0.85% 红涨 / 绿跌，红涨绿跌配色）+ ≥1% 追加既有 QUIPS 台词（1/3/5 三档复用原分档）、≥3% 金色强调样式；弹入 pop 动画，3.6s 淡出自动移除；同宿主重复弹时先移除旧气泡。
 
-**回归**：`tests/cdpSmoke.js` 新增真实浏览器断言「实时涨跌气泡出现（首次加载即弹）」——注意 cdpSmoke 基于 `git archive HEAD`，断言仅在代码提交后生效。
+**踩坑（真实浏览器时序，DOM 桩测不到）**：气泡最初内嵌在宿主卡片容器里，但 `fetchUniverse` 回调与快讯刷新都会整格重绘 `innerHTML`——气泡挂上几毫秒就被清除，且签名不变不重弹，等于永远看不见。定位过程：CDP 探针 + `addScriptToEvaluateOnNewDocument` 埋 appendChild 计数钩子，实锤气泡在 2.4s 被正确创建（`+2.18% 就这点本事？`）但随即消失。修复：气泡改 `position: fixed` 挂在 `document.body`、按宿主 `getBoundingClientRect()` 实时坐标锚定（底部箭头指向头像），彻底脱离重绘容器。
+
+**回归**：`tests/cdpSmoke.js` 新增真实浏览器断言「实时涨跌气泡出现（轮询等待行情快照渲染后弹出）」——注意 cdpSmoke 基于 `git archive HEAD`，断言仅在代码提交后生效。
 
 **验证**：全量 12 套件全绿；`node --check` 通过；CDP 真实浏览器冒烟（提交后含气泡断言）通过。
 
