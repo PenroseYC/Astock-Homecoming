@@ -75,6 +75,30 @@
     }, 20000);
   }
 
+  // v3.0.1 稳定性兜底：捕获所有异步静默失败（委托链/轮询/行情等任何未处理 rejection）
+  // 与同步脚本错误，统一 console 留痕并节流 toast 提示，避免「点了没反应」无从排查。
+  let lastErrToastText = '';
+  let lastErrToastAt = 0;
+  function reportFatal(kind, text) {
+    console.error('[' + kind + ']', text);
+    const now = Date.now();
+    if (now - lastErrToastAt < 3000 && text === lastErrToastText) return; // 同一错误 3s 内不重复打扰
+    lastErrToastText = text;
+    lastErrToastAt = now;
+    try { UI.toast('⚠️ 操作异常：' + String(text).slice(0, 80)); } catch (e) { /* UI 未就绪时静默 */ }
+  }
+  window.addEventListener('unhandledrejection', ev => {
+    const r = ev.reason || {};
+    // 行情代理未连接这类预期内错误由 UI.setError 呈现，不重复弹 toast
+    if (r && r.connectionError) return;
+    reportFatal('Promise', (r && r.message) || String(r));
+  });
+  window.addEventListener('error', ev => {
+    // 过滤资源加载失败（图片/脚本 404 等由对应 UI 状态呈现）
+    if (ev.target && ev.target !== window && (ev.target.src || ev.target.href)) return;
+    reportFatal('Script', ev.message || '未知脚本错误');
+  }, true);
+
   async function boot() {
     await E.hydrate(); // 先从服务端拉取权威存档（data/save.json），旧 localStorage 档自动迁移
     const saved = E.loadRun();

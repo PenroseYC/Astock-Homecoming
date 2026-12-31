@@ -129,6 +129,14 @@
   const HISTORY_CACHE = new Map();
   const HISTORY_TTL = 10 * 60 * 1000;
 
+  // v3.0.1 稳定性：批量扫描/长会话下缓存 Map 无限增长会拖垮内存，超限清掉最早一半
+  function trimCache(map, cap) {
+    if (map.size <= (cap || 150)) return;
+    const drop = Math.floor(map.size / 2);
+    const keys = [...map.keys()].slice(0, drop);
+    for (const k of keys) map.delete(k);
+  }
+
   async function fetchHistory(code, limit) {
     if (mode === 'demo') return { code, klines: [] };
     const key = code + '|' + (limit || 60);
@@ -137,6 +145,7 @@
     const data = await request('/history?code=' + encodeURIComponent(code) + '&limit=' + (limit || 60));
     const klines = (data && data.klines) || [];
     HISTORY_CACHE.set(key, { ts: Date.now(), klines });
+    trimCache(HISTORY_CACHE, 150);
     return { code, klines };
   }
 
@@ -159,6 +168,7 @@
     try {
       const data = await request('/indicators?code=' + encodeURIComponent(code) + '&limit=' + (limit || 120));
       IND_CACHE.set(key, { ts: Date.now(), data });
+      trimCache(IND_CACHE, 150);
       return data;
     } catch (e) { return null; }
   }
@@ -270,6 +280,7 @@
     }
     const out = { items, errors, count: Object.keys(items).length, requested: list.length };
     FACTOR_CACHE.set(key, { ts: Date.now(), data: out });
+    trimCache(FACTOR_CACHE, 150);
     return out;
   }
 
