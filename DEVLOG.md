@@ -702,11 +702,11 @@
 
 ## 当前状态（v3.0.5 · 2026-12-31）
 
-**版本线**：v1.0 纯净版 → v1.1~v2.0 路线图全量 → v2.2 战斗规则重做 → v2.3~v2.9 军师自动驾驶全链路 → v3.0.0 收官（B5/B7/P3）→ v3.0.1 稳定性 → v3.0.2 性能与安全 → v3.0.3 军师 universe 接缝回归修复 → v3.0.4 项目更名 Astock-Homecoming → **v3.0.5 盘中实时涨跌气泡**。
+**版本线**：v1.0 纯净版 → v1.1~v2.0 路线图全量 → v2.2 战斗规则重做 → v2.3~v2.9 军师自动驾驶全链路 → v3.0.0 收官（B5/B7/P3）→ v3.0.1 稳定性 → v3.0.2 性能与安全 → v3.0.3 军师 universe 接缝回归修复（+ 启动器升级：start.bat 自动开浏览器/端口检测 + 桌面快捷方式）→ v3.0.4 项目更名 Astock-Homecoming → **v3.0.5 盘中实时涨跌气泡（含视觉调优与弹窗遮挡修复）**。
 
 **测试矩阵（12 套件全绿）**：
 - engine 15 / strategies 13 / indicators 15 / factors 69 / autoPilot 104 / autoPilotBacktest 66 / autoPilotEngine 18 / autoPilotProtective 55 / autoPilotUi 14 / uiSmoke 40 / calendarReplay 32 / universeMeta 9 / factor_parity 36（Python）
-- 另有 `tests/cdpSmoke.js` 真实浏览器 CDP 冒烟 17 项；`node --check` 全 JS + `py_compile` 通过。
+- 另有 `tests/cdpSmoke.js` 真实浏览器 CDP 冒烟 **18 项**（v3.0.5 起含「实时涨跌气泡出现」断言）；`node --check` 全 JS + `py_compile` 通过。
 
 **资源版本**：`index.html ?v=3.0.5` / SW `battlestock-v3.0.5`（JS/CSS network-first，改动强刷即生效；SW 缓存名单升级时需递增缓存名）。
 
@@ -716,5 +716,11 @@
 3. 外部数据源不可靠时功能必须优雅降级 + 如实披露覆盖率，不拿残缺数据当有效数据（v2.4/v2.6 教训）。
 4. 涉及外部数据源的结论必须先实测再写文档（v2.5 教训）。
 5. 从存档剔除的「可重建」字段，必须同时核对其运行时重建路径是否补齐所有下游注册（v3.0.3 教训）。
+
+**启动方式**：双击桌面快捷方式「Astock-Homecoming」（或项目根目录 `start.bat`）——自动检测端口占用、2 秒后自动打开浏览器；关闭窗口即停止服务。存档权威副本在 `data/save.json`。
+
+**维护规则（历轮踩坑沉淀，续）**：
+6. cdpSmoke / 探针基于 `git archive HEAD` 导出已提交代码——**验证未提交的新代码前必须先 commit**，否则测的是旧代码（v3.0.5 教训）。
+7. 挂在重绘容器（innerHTML 整格重建）里的临时浮层会被随手清除——**浮层一律 `position: fixed` 挂 `document.body`，按 `getBoundingClientRect()` 锚定**（v3.0.5 气泡教训）；弹窗遮罩层之下不放交互元素，弹窗打开时的提示类浮层应推迟到弹窗关闭后补显。
 
 **未完成事项**：见 `PLAN.md` 第五节（财报因子 ROE 等因无数据源按用户指示不做）。
