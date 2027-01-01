@@ -10,7 +10,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Node](https://img.shields.io/badge/Node-18%2B-green.svg)](https://nodejs.org/)
-[![Release](https://img.shields.io/badge/release-v3.0.2-orange.svg)](https://github.com/PenroseYC/Astock-Homecoming/releases)
+[![Release](https://img.shields.io/badge/release-v4.2.2-orange.svg)](https://github.com/PenroseYC/Astock-Homecoming/releases)
 
 </div>
 
@@ -58,6 +58,13 @@
 </div>
 
 ---
+
+## 🆕 v4.2.x 版本说明（2027-01-01）
+
+- ⚔️ **v4.2 历练系统（试炼塔挂机打怪线）**：把队员养成从看盘线整体搬出——试炼塔 1–500 层（5 区 × 100 层，层主/区域首领）+ 通关后无限巅峰层（每周轮换词缀）；500 级 + 5 转职、5 属性加点、4 槽 5 阶装备（强化/升阶/分解/自动穿装）、6 职业 × 3 技能自动战斗、每日副本 ×2 + 极速挂机 ×2 + 离线挂机（12h 封顶）、试炼商店/怪物图鉴/成就/名人堂历练榜/战绩分享卡。**与主线硬隔离**：不读行情、不认交易日、不写账户净值；旧档等级/天赋点自动折算为历练属性点。美术素材为 AI 生成的 WebP（缺失自动 emoji 兜底）。
+- 📈 **v4.2.2 回测成交量约束**：军师回测新增**成交量参与率上限**（默认单笔 ≤ 上日成交量 10%，面板可选 5%/10%/25%/不限）——额度不足一手整单拦截、超出砍量成交，杜绝回测高估可成交量；顺带把新浪兜底 K 线的成交量口径（股）归一到「手」。
+- 🛡 **v4.2.2 访问白名单配置化**：v3.0.2 的本机访问三重防线（Host/Origin/静态白名单 + 监听地址）支持通过 `config.local.json` 的 `server` 段放宽——局域网/VPS 部署不再需要改代码；默认行为不变（仅本机），配置条目逐条格式校验、非法条目丢弃、默认项不可移除。
+- 🛡 **v4.2.1 安全守卫**：服务端全部出站请求统一经 `safe_urlopen`（协议/上游主机白名单/拒绝内网与元数据地址/跳转复核）；金十 MCP 端点强制 https 公网域名且禁跳转（防 Bearer 外泄）。
 
 ## 🆕 v3.0.x 版本说明（2026-12-31）
 
@@ -190,7 +197,7 @@ docker compose up -d
 - 📄 **复盘报告**：一键导出 Markdown。
 - 🧯 **自动保护**：净值跌破清盘线 0.70 自动暂停托管；**价格止损/止盈强制离场**（默认关闭，风控面板可开）；已结算交易日拒绝调仓；参数核心逻辑锁定防过拟合。
 
-**诚实说明**：回测是历史模拟，不含成交量约束；支持**基准超额对比**（上证/沪深300/科创50/创业板指/中证1000）与 **0.1%~0.5% 滑点建模**（v2.8.0），军师不预测未来，因子会衰减，样本内好看 ≠ 未来赚钱。回测里 PE/PB 因子不可用（缺历史估值数据），价值类模板在回测中会自动降级。
+**诚实说明**：回测是历史模拟，含**基准超额对比**（上证/沪深300/科创50/创业板指/中证1000）、**0.1%~0.5% 滑点建模**（v2.8.0）与**成交量参与率约束**（默认 10%，v4.2.2）——但不含盘口撮合，军师不预测未来，因子会衰减，样本内好看 ≠ 未来赚钱。回测里 PE/PB 因子不可用（缺历史估值数据），价值类模板在回测中会自动降级。
 
 ### 行情会呼吸，角色会说话
 
@@ -219,7 +226,10 @@ docker compose up -d
 │   factors.js    横截面因子库：9 技术因子 + PE/PB 等基本面因子；去极值 / Z-score / 分位排名 /
 │                 市值中性化 / 多因子合成打分
 │   autoPilot.js  军师自动驾驶：6 个免费模板、选股评分、目标权重（等权/因子加权/风险平价）、
-│                 板块集中度封顶 + 补位、调仓规划、策略回测（次日开盘成交 / T+1 / 含费）
+│                 板块集中度封顶 + 补位、调仓规划、策略回测（次日开盘成交 / T+1 / 含费 / 成交量约束）
+│   trialData.js  历练静态表：区域/怪物/技能/品阶/词条/副本/商店/转职（v4.2）
+│   trial.js      历练纯规则引擎：经验/属性/战斗/掉落/强化/离线/迁移（不依赖 engine.js）
+│   trialUi.js    历练面板：战斗舞台、页签、飘字（独立于主线渲染，tick 不触整页重绘）
 │   kline.js      SVG 蜡烛图 + 量柱 + MA + 迷你走势线
 │   strategies.js 策略卡信号与回测（海龟/双均线/RSI/ATR吊灯）
 │   share.js      战报分享卡 Canvas PNG
@@ -269,16 +279,21 @@ node tests/autoPilotEngine.test.js    # 18 项引擎集成（真实 tradeBuy/tra
 node tests/autoPilotProtective.test.js  # 55 项强制离场（止损/止盈）与事后打分用例
 node tests/autoPilotUi.test.js    # 14 项军师面板交互
 
+# 历练系统
+node tests/trial.test.js          # 217 项：等级/属性/战斗/掉落/强化/每日/离线/迁移 + 28 天节奏模拟器
+
 # 全应用渲染冒烟 + 跨语言一致性 + 回顾/日程
 node tests/uiSmoke.test.js        # 40 项：空存档/招募/交易/各弹窗/侦察兵/鉴宝/K线/结算/终局/旧存档
 node tests/calendarReplay.test.js # 32 项：战报回顾与魔王阶段日程推演
 python tests/factor_parity.py     # 36 项：JS 与 Python 因子公式逐项比对（容差 1e-6）
+python tests/egress_guard.py      # 55 项：出站请求守卫（SSRF/命令注入防线）
+python tests/access_config.py     # 23 项：访问白名单配置化（默认仅本机/非法条目丢弃）
 
 # 真实浏览器冒烟（需 Edge/Chrome headless + 隔离端口）
-node tests/cdpSmoke.js            # 17 项：招募→买茅台→装备栏→结算→回顾→日程→预设→总览→零报错
+node tests/cdpSmoke.js            # 35 项：招募→买茅台→装备栏→结算→回顾→日程→预设→总览→历练面板→零报错
 ```
 
-合计 **494 项断言**。CI 工作流（`.github/workflows/ci.yml`）自动执行全部语法检查、测试与密钥扫描。
+合计 **836 项断言**（JS 687 + Python 114 + CDP 35）。CI 工作流（`.github/workflows/ci.yml`）自动执行全部语法检查、测试与密钥扫描。
 
 ## 📡 快讯频道（MCP 接入）
 

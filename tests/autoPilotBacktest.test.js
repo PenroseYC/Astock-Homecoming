@@ -320,5 +320,60 @@ function makePanel(n, days, opts) {
   ok(r3.ok && r3.stats.benchTotalReturn == null, '非法基准数据被安全忽略');
 }
 
+// ===== 16. v4.2.2 成交量参与率约束 =====
+{
+  // 极小成交量：额度不足一手 → 订单整单未成交
+  const tinyPanel = {};
+  const codes = ['A', 'B', 'C', 'D', 'E'];
+  codes.forEach((c, i) => {
+    const ks = [];
+    let p = 20 + i;
+    for (let d = 0; d < 120; d++) {
+      const date = '2026-' + String(Math.floor(d / 28) + 1).padStart(2, '0') + '-' + String((d % 28) + 1).padStart(2, '0');
+      const open = p;
+      p = p * (1 + 0.003 + i * 0.001);
+      // 每日仅 2 手成交量：10% 参与率 → 额度 20 股 < 1 手，全部被拦
+      ks.push(bar(date, open, p, 2));
+    }
+    tinyPanel[c] = ks;
+  });
+  const blocked = AP.autoPilotBacktest('momentum', tinyPanel, { warmup: 60, windowBars: 70 });
+  ok(blocked.ok, '极小成交量场景可运行', blocked.reason);
+  ok(blocked.stats.buyCount === 0 && blocked.stats.sellCount === 0,
+    '额度不足一手时全部订单被拦截',
+    `buy=${blocked.stats.buyCount} sell=${blocked.stats.sellCount}`);
+  ok(blocked.stats.volBlockedOrders > 0, 'volBlockedOrders 已统计：' + blocked.stats.volBlockedOrders);
+  ok(blocked.stats.volCappedOrders === 0, '被拦截的订单不计入砍量');
+  ok(blocked.curve.every(c => Math.abs(c.nav - 1) < 1e-6), '全程空仓净值恒为 1');
+
+  // 关闭约束（volPart=0）→ 可以正常建仓
+  const free = AP.autoPilotBacktest('momentum', tinyPanel, { warmup: 60, windowBars: 70, volPart: 0 });
+  ok(free.ok && free.stats.buyCount > 0, 'volPart=0 不约束（正常建仓）', String(free.stats.buyCount));
+  ok(free.stats.volBlockedOrders === 0 && free.stats.volCappedOrders === 0, '不约束时统计为 0');
+
+  // 砍量：单笔上限 10% 上日成交量，持仓价值超出额度时订单被砍到额度
+  const capPanel = makePanel(8, 160);
+  const capped = AP.autoPilotBacktest('momentum', capPanel, {
+    warmup: 60, windowBars: 70, volPart: 0.001
+  });
+  ok(capped.ok, '极小参与率场景可运行', capped.reason);
+  ok(capped.stats.volCappedOrders > 0 || capped.stats.volBlockedOrders > 0,
+    '极小参与率触发约束统计', `capped=${capped.stats.volCappedOrders} blocked=${capped.stats.volBlockedOrders}`);
+  ok(capped.stats.finalNav <= AP.autoPilotBacktest('momentum', capPanel, {
+    warmup: 60, windowBars: 70, volPart: 0
+  }).stats.finalNav + 1e-9, '约束后的期末净值不高于不约束（仓位被额度压制）');
+
+  // 默认参与率 0.1：正常流动性下基本不触发
+  const normal = AP.autoPilotBacktest('momentum', capPanel, { warmup: 60, windowBars: 70 });
+  ok(normal.stats.volPart === 0.1, '默认参与率为 0.1');
+  ok(normal.stats.volBlockedOrders === 0, '正常流动性下无整单拦截');
+
+  // 约束不改变调仓决策次数（订单规划与成交解耦）
+  const plain = AP.autoPilotBacktest('momentum', capPanel, { warmup: 60, windowBars: 70, volPart: 0 });
+  ok(normal.stats.rebalances === plain.stats.rebalances,
+    '参与率不改变调仓决策次数',
+    `${normal.stats.rebalances} vs ${plain.stats.rebalances}`);
+}
+
 console.log(`\n${pass} 通过, ${fail} 失败`);
 process.exit(fail ? 1 : 0);

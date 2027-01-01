@@ -2185,6 +2185,7 @@
     universe: 30,         // 候选池大小
     bench: '',            // v2.8 基准指数键（sse/star/hs300/gem/zz1000，空=不对比）
     slippage: 0,          // v2.8 滑点（单边冲击成本，0~0.02）
+    volPart: 0.1,         // v4.2.2 成交量参与率上限（单笔 ≤ 上日成交量 × volPart，0 = 不约束）
     loading: false,
     progress: { done: 0, total: 0, stage: '' },
     results: [],          // [{templateId, ok, stats, curve, ...}]
@@ -2283,6 +2284,12 @@
           ? `🛑 止损 ${r.stats.stopLossCount} 次 / 🎯 止盈 ${r.stats.takeProfitCount} 次` : '—')}
         ${row('累计费用', r => `${money(r.stats.fees)}（占本金 ${r.stats.costRatio.toFixed(2)}%）`)}
         ${apBtState.slippage > 0 ? row('滑点成本', r => `${money(r.stats.slippageCost)}（${(apBtState.slippage * 100).toFixed(1)}% 单边）`) : ''}
+        ${apBtState.volPart > 0 ? row('成交量约束', r => {
+          const capped = r.stats.volCappedOrders || 0, blocked = r.stats.volBlockedOrders || 0;
+          return (capped || blocked)
+            ? `砍量 ${capped} 笔 / 因额度不足未成交 ${blocked} 笔`
+            : `未触发（≤ ${(apBtState.volPart * 100).toFixed(0)}% 上日成交量）`;
+        }) : ''}
         ${row('已实现盈亏', r => `<span class="${r.stats.realized >= 0 ? 'pnl-up' : 'pnl-down'}">${r.stats.realized >= 0 ? '+' : ''}${money(r.stats.realized)}</span>`)}
       </tbody></table></div>`;
     const charts = cols.filter(r => r.ok).map(r => {
@@ -2295,7 +2302,7 @@
       </div>`;
     }).join('');
     return table + `<div class="ap-bt-charts">${charts}</div>
-      <div class="ap-diag">说明：回测为历史模拟，${apBtState.slippage > 0 ? `已按 ${(apBtState.slippage * 100).toFixed(1)}% 单边滑点建模` : '不含滑点与成交量约束'}${apBtState.bench ? '；灰色虚线为基准指数净值' : ''}；样本内表现不代表未来收益。降级标记表示该模板的首选因子（基本面）无数据，已用技术因子替代。</div>`;
+      <div class="ap-diag">说明：回测为历史模拟，${apBtState.slippage > 0 ? `已按 ${(apBtState.slippage * 100).toFixed(1)}% 单边滑点建模` : '不含滑点'}${apBtState.volPart > 0 ? `；单笔成交 ≤ ${(apBtState.volPart * 100).toFixed(0)}% 上日成交量` : '；不含成交量约束'}${apBtState.bench ? '；灰色虚线为基准指数净值' : ''}；样本内表现不代表未来收益。降级标记表示该模板的首选因子（基本面）无数据，已用技术因子替代。</div>`;
   }
 
   function renderApBacktest() {
@@ -2317,6 +2324,8 @@
       `<option value="${b[0]}" ${apBtState.bench === b[0] ? 'selected' : ''}>${b[1]}</option>`).join('');
     const slipOpts = [[0, '无'], [0.001, '0.1%'], [0.002, '0.2%'], [0.005, '0.5%']].map(s =>
       `<option value="${s[0]}" ${Math.abs(apBtState.slippage - s[0]) < 1e-9 ? 'selected' : ''}>${s[1]}</option>`).join('');
+    const volPartOpts = [[0, '不限'], [0.05, '5%'], [0.1, '10%'], [0.25, '25%']].map(s =>
+      `<option value="${s[0]}" ${Math.abs(apBtState.volPart - s[0]) < 1e-9 ? 'selected' : ''}>${s[1]}</option>`).join('');
     box.innerHTML = `
       <div class="ap-desc">回测按真实交易日推进：第 t 日收盘后做决策，第 t+1 日开盘成交；当日买入次日才可卖（T+1）。
       佣金万 2.5（最低 5 元）、卖出印花税 0.05% 全部计入。</div>
@@ -2332,7 +2341,9 @@
         <select id="ap-bt-bench">${benchOpts}</select>
         <span style="font-size:12px;font-weight:900">滑点</span>
         <select id="ap-bt-slip">${slipOpts}</select>
-        <span class="muted" style="font-size:11px">基准用于计算超额收益并叠加到曲线</span>
+        <span style="font-size:12px;font-weight:900">成交量上限</span>
+        <select id="ap-bt-volpart">${volPartOpts}</select>
+        <span class="muted" style="font-size:11px">基准用于计算超额收益并叠加到曲线；成交量上限防回测高估可成交量</span>
       </div>
       <div class="ap-templates" style="margin-top:8px">${tplBtns}</div>
       ${apBtResultsHTML()}`;
@@ -2365,6 +2376,11 @@
     if (slipSel && !slipSel._bound) {
       slipSel._bound = true;
       slipSel.addEventListener('change', e => { apBtState.slippage = Number(e.target.value); apBtReset(); renderApBacktest(); });
+    }
+    const volPartSel = document.getElementById('ap-bt-volpart');
+    if (volPartSel && !volPartSel._bound) {
+      volPartSel._bound = true;
+      volPartSel.addEventListener('change', e => { apBtState.volPart = Number(e.target.value); apBtReset(); renderApBacktest(); });
     }
   }
 
@@ -2441,7 +2457,8 @@
           windowBars: 130,
           benchKlines: benchKlines || undefined,
           benchName: benchKlines ? (BENCH_NAMES[apBtState.bench] || apBtState.bench) : undefined,
-          slippage: apBtState.slippage
+          slippage: apBtState.slippage,
+          volPart: apBtState.volPart
         });
         results.push(Object.assign({ templateId: tid }, r));
       }

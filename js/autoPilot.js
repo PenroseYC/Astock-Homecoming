@@ -875,6 +875,7 @@
    *   - 订单在第 t+1 日**开盘**成交
    *   - 当日买入次日才可卖（T+1）
    *   - 因子只用已完成 K 线，绝不回写未收盘 bar
+   *   - v4.2.2：单笔成交股数 ≤ 决策时已知成交量（上一交易日）× volPart（参与率）
    *
    * @param {Object} template 模板 id 或已 normalize 的模板
    * @param {Object} panelByCode { code: klines[] }
@@ -882,7 +883,8 @@
    *   initial=1000000, lotSize=100, commissionRate=0.00025, stampTaxRate=0.0005,
    *   minCommission=5, exposure=0.95, maxPositions=8, minLotValuePct=0.01,
    *   warmup=130, windowBars=130, startAt, endAt,
-   *   sectors, amounts, minAvgAmount, maxSectorWeight, onProgress
+   *   sectors, amounts, minAvgAmount, maxSectorWeight, onProgress,
+   *   volPart=0.1（成交量参与率上限，0 = 不约束）
    * }
    */
   function autoPilotBacktest(template, panelByCode, opts) {
@@ -917,6 +919,10 @@
     const takeProfit = Number(o.takeProfit) || 0;  // 正数，如 0.30；0 = 不启用
     // v2.8：滑点建模（单边冲击成本，0~5%）与指数基准（超额收益对比）
     const slippage = Math.min(0.05, Math.max(0, Number(o.slippage) || 0));
+    // v4.2.2：成交量参与率约束——单笔订单成交股数 ≤ 上一交易日成交量 × volPart。
+    // K 线 volume 单位为「手」（×100 = 股）；0 = 不约束。默认 10%。
+    const volPart = Math.min(1, Math.max(0, o.volPart == null ? 0.1 : Number(o.volPart)));
+    const VOL_HAND = 100;                 // 1 手 = 100 股
     const benchMap = {};
     for (const b of (Array.isArray(o.benchKlines) ? o.benchKlines : [])) {
       const d = String((b && b.date) || '');
@@ -977,6 +983,8 @@
     let pending = [];                     // 待执行订单（在 t+1 开盘成交）
     let fees = 0, buyCount = 0, sellCount = 0, realized = 0, wins = 0;
     let slippageCost = 0;                 // v2.8：累计滑点成本（按无滑点成交额估算）
+    let volCappedOrders = 0;              // v4.2.2：被参与率上限砍量的订单数
+    let volBlockedOrders = 0;             // v4.2.2：参与率额度不足一手而整单未成交的订单数
     let turnoverSum = 0, turnoverMax = 0;
     let lastRebalanceT = -Infinity;
 
@@ -995,10 +1003,22 @@
           const bar = (bi >= 0 && ds[bi] === date) ? barsByCode[ord.code][bi] : null;
           const rawPx = Number(bar && bar.open);
           if (!isFinite(rawPx) || rawPx <= 0) continue;
+          // v4.2.2：成交量参与率约束——额度按决策时已知的上一交易日成交量计算
+          //（第 t 日开盘成交，当日全日成交量在决策时还不可知，故用 t-1 日）。
+          let capQty = ord.qty;
+          if (volPart > 0) {
+            const pv = Number(bi >= 1 ? barsByCode[ord.code][bi - 1].volume : bar.volume);
+            if (isFinite(pv) && pv > 0) {
+              capQty = Math.floor((pv * VOL_HAND * volPart) / lotSize) * lotSize;
+              if (capQty <= 0) { volBlockedOrders++; continue; }
+              if (capQty < ord.qty) volCappedOrders++;
+            }
+          }
+          const fillQty = Math.min(ord.qty, capQty);
           const px = ord.side === 'sell' ? rawPx * (1 - slippage) : rawPx * (1 + slippage);
-          if (slippage > 0) slippageCost += ord.qty * rawPx * slippage;
+          if (slippage > 0) slippageCost += fillQty * rawPx * slippage;
           if (ord.side === 'sell') {
-            let remain = ord.qty;
+            let remain = fillQty;
             const idxs = lots
               .map((l, i) => ({ i, l }))
               .filter(x => x.l.code === ord.code && x.l.buyIdx < t)
@@ -1018,12 +1038,12 @@
             }
             for (let i = lots.length - 1; i >= 0; i--) if (lots[i].qty <= 0) lots.splice(i, 1);
           } else {
-            const value = ord.qty * px;
+            const value = fillQty * px;
             const fee = feeFor(value, 'buy');
             if (value + fee > cash) continue;
             cash -= value + fee;
             fees += fee;
-            lots.push({ code: ord.code, qty: ord.qty, buyIdx: t, cost: (value + fee) / ord.qty });
+            lots.push({ code: ord.code, qty: fillQty, buyIdx: t, cost: (value + fee) / fillQty });
             buyCount++;
           }
           lastPrice[ord.code] = px;
@@ -1226,6 +1246,10 @@
         benchTotalReturn: benchTotalReturn == null ? null : r4(benchTotalReturn * 100),
         excessReturn: excessReturn == null ? null : r4(excessReturn * 100),
         slippageCost: r2(slippageCost),
+        // v4.2.2：成交量参与率约束
+        volPart: volPart,
+        volCappedOrders,
+        volBlockedOrders,
         benchPoints: curve.filter(c => c.benchNav != null).length
       },
       benchName: benchAnchor > 0 ? String(o.benchName || '') : ''

@@ -2,5 +2,12 @@
   "jin10": {
     "serverUrl": "https://mcp.jin10.com/mcp",
     "authorization": "Bearer YOUR_JIN10_API_KEY_HERE"
+  },
+  "server": {
+    "bind": "127.0.0.1",
+    "allowedHosts": [],
+    "allowedOrigins": [],
+    "staticAllowDirs": [],
+    "staticAllowFiles": []
   }
 }

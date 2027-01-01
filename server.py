@@ -40,6 +40,76 @@ SAVE_FILE = ROOT / "data" / "save.json"   # 游戏存档权威副本（run + met
 DISK_CACHE_TTL = 30 * 60   # 磁盘缓存保留 30 分钟，主要服务冷启动与上游抖动
 QUOTE_TTL = 60         # 1 分钟缓存：游戏实时性与稳定性的平衡点；上游失败时才回退磁盘缓存
 
+# ===== 访问白名单（v4.2.2 配置化）=====
+# v3.0.2 起默认仅允许本机访问（Host/Origin/静态三重白名单 + 监听 127.0.0.1）。
+# 局域网/VPS 部署时在 config.local.json 的 server 段放宽（条目为「追加」而非替换，默认项始终保留）：
+#   { "server": { "bind": "0.0.0.0",
+#                 "allowedHosts": ["192.168.1.10:8765"],
+#                 "allowedOrigins": ["http://192.168.1.10:8765"],
+#                 "staticAllowDirs": [], "staticAllowFiles": [] } }
+# 安全约束：配置项逐条格式校验，非法条目（通配符、空格、null、file:// 等）直接丢弃；
+# bind 只接受主机名/IP 字面量；放宽后请自行确保处于可信网络。
+DEFAULT_STATIC_DIRS = ("css", "js", "assets", "docs")
+DEFAULT_STATIC_FILES = ("index.html", "manifest.json", "sw.js", "favicon.ico", "robots.txt")
+_HOST_ENTRY_RE = re.compile(r"^[a-z0-9._\-\[\]]+(:\d+)?$", re.I)
+_ORIGIN_ENTRY_RE = re.compile(r"^https?://[a-z0-9._\-\[\]]+(:\d+)?$", re.I)
+_BIND_RE = re.compile(r"^[a-zA-Z0-9._\-]+$")
+_ACCESS_CFG = None
+
+
+def _clean_entries(values, pattern, label):
+    """逐条校验白名单配置：非法条目丢弃并记日志，返回（合法列表, 丢弃数）。"""
+    dropped = 0
+    out = []
+    for v in values if isinstance(values, list) else []:
+        s = str(v).strip()
+        if s and pattern.match(s):
+            out.append(s.lower() if label == "allowedHosts" else s)
+        else:
+            dropped += 1
+            log("config.local.json server.%s 非法条目已丢弃: %r" % (label, v))
+    return out, dropped
+
+
+def load_access_config(path=None):
+    """读取 config.local.json 的 server 段，返回规范化访问配置（非法项降级为默认）。"""
+    cfg = {}
+    p = path or (ROOT / "config.local.json")
+    try:
+        if p.exists():
+            raw = json.loads(p.read_text(encoding="utf-8")).get("server")
+            if isinstance(raw, dict):
+                cfg = raw
+    except (OSError, ValueError) as e:
+        log("config.local.json server 段解析失败，使用默认本机白名单: %s" % e)
+
+    hosts, d1 = _clean_entries(cfg.get("allowedHosts"), _HOST_ENTRY_RE, "allowedHosts")
+    origins, d2 = _clean_entries(cfg.get("allowedOrigins"), _ORIGIN_ENTRY_RE, "allowedOrigins")
+    sdirs, _d3 = _clean_entries(cfg.get("staticAllowDirs"), re.compile(r"^[a-zA-Z0-9._\-]+$"), "staticAllowDirs")
+    sfiles, _d4 = _clean_entries(cfg.get("staticAllowFiles"), re.compile(r"^[a-zA-Z0-9._\-]+$"), "staticAllowFiles")
+    bind = "127.0.0.1"
+    raw_bind = str(cfg.get("bind") or "").strip()
+    if raw_bind and _BIND_RE.match(raw_bind) and raw_bind not in ("0", "-"):
+        bind = raw_bind
+    elif raw_bind:
+        log("config.local.json server.bind 非法，回退 127.0.0.1: %r" % cfg.get("bind"))
+    return {
+        "bind": bind,
+        "allowedHosts": hosts,
+        "allowedOrigins": origins,
+        "staticAllowDirs": sdirs,
+        "staticAllowFiles": sfiles,
+        "relaxed": bool(hosts or origins or sdirs or sfiles or bind != "127.0.0.1"),
+        "dropped": d1 + d2,
+    }
+
+
+def get_access_config():
+    global _ACCESS_CFG
+    if _ACCESS_CFG is None:
+        _ACCESS_CFG = load_access_config()
+    return _ACCESS_CFG
+
 # ===== 出站请求守卫（防 SSRF）=====
 # 本服务所有上游请求必须经 safe_urlopen()：只允许 http(s) 协议、主机在上游白名单内、且不是本机/内网地址；
 # 跳转后的目标也要复核（防止上游 302 把请求带到任意主机）。白名单 = 下面各上游常量实际用到的主机。
@@ -847,7 +917,9 @@ def get_kline_sina(secid, limit=2):
         out.append({
             "date": x.get("day", ""), "open": num(x.get("open")), "close": close,
             "high": num(x.get("high")), "low": num(x.get("low")),
-            "volume": num(x.get("volume")), "amount": 0.0, "amplitude": 0.0,
+            # v4.2.2：新浪日K volume 单位是「股」，腾讯/东财是「手」——统一归一到「手」，
+            # 否则 K 线量柱与回测成交量约束会因兜底源切换产生 100 倍口径漂移。
+            "volume": num(x.get("volume")) / 100.0, "amount": 0.0, "amplitude": 0.0,
             "chgPct": chg_pct, "chg": chg, "turnover": 0.0
         })
         prev_close = close
@@ -1581,10 +1653,12 @@ class Handler(BaseHTTPRequestHandler):
     # 防线2（Origin 白名单）：CORS 响应头只对同源/file://（Origin: null）下发，
     # 其他网页的跨域读取被浏览器拦截，防止任意网页窃取本机存档与行情。
     def _allowed_hosts(self):
-        return {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT, "[::1]:%d" % PORT}
+        base = {"127.0.0.1:%d" % PORT, "localhost:%d" % PORT, "[::1]:%d" % PORT}
+        return base | set(get_access_config()["allowedHosts"])
 
     def _allowed_origins(self):
-        return {"http://127.0.0.1:%d" % PORT, "http://localhost:%d" % PORT, "null"}
+        base = {"http://127.0.0.1:%d" % PORT, "http://localhost:%d" % PORT, "null"}
+        return base | set(get_access_config()["allowedOrigins"])
 
     def _check_host(self):
         host = (self.headers.get("Host") or "").strip().lower()
@@ -1871,8 +1945,14 @@ class Handler(BaseHTTPRequestHandler):
     # 之前整个根目录可读，config.local.json（金十密钥）、data/save.json（存档）、
     # 全部源码与测试都能被浏览器直接 GET；file:// 页面（Origin: null）在本机 CORS
     # 白名单内，等于任何下载打开的 HTML 都能偷走密钥。
-    STATIC_ALLOW_DIRS = ("css", "js", "assets", "docs")
-    STATIC_ALLOW_FILES = ("index.html", "manifest.json", "sw.js", "favicon.ico", "robots.txt")
+    # v4.2.2：额外目录/文件可通过 config.local.json server 段追加（默认项不可移除）。
+    @classmethod
+    def _static_allow(cls):
+        acc = get_access_config()
+        return (
+            tuple(DEFAULT_STATIC_DIRS) + tuple(acc["staticAllowDirs"]),
+            tuple(DEFAULT_STATIC_FILES) + tuple(acc["staticAllowFiles"]),
+        )
 
     def _send_static(self, rel_path):
         """安全静态文件服务：防目录穿越 + 前端资源白名单。"""
@@ -1884,8 +1964,9 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(403, {"error": "禁止访问"})
         if target.exists() and target.is_file():
             parts = [p for p in rel.split("/") if p not in ("", ".")]
-            allowed = (len(parts) == 1 and parts[0] in self.STATIC_ALLOW_FILES) or \
-                (len(parts) >= 2 and parts[0] in self.STATIC_ALLOW_DIRS)
+            allow_dirs, allow_files = self._static_allow()
+            allowed = (len(parts) == 1 and parts[0] in allow_files) or \
+                (len(parts) >= 2 and parts[0] in allow_dirs)
             if not allowed:
                 return self._send(403, {"error": "禁止访问"})
         elif not target.exists() or not target.is_file():
@@ -1923,12 +2004,18 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     DISK_CACHE.mkdir(parents=True, exist_ok=True)
-    log("Astock-Homecoming · 本地行情代理已启动: http://127.0.0.1:%d" % PORT)
+    ACC = get_access_config()
+    log("Astock-Homecoming · 本地行情代理已启动: http://%s:%d" % ("127.0.0.1" if ACC["bind"] in ("127.0.0.1", "localhost") else ACC["bind"], PORT))
+    if ACC["relaxed"]:
+        log("⚠️ 访问白名单已放宽（config.local.json server 段）：监听 %s，追加 Host %d 条 / Origin %d 条 / 静态目录 %d 条——请确保处于可信网络"
+            % (ACC["bind"], len(ACC["allowedHosts"]), len(ACC["allowedOrigins"]), len(ACC["staticAllowDirs"])))
+        if ACC["dropped"]:
+            log("⚠️ 白名单配置中 %d 条非法条目已被丢弃" % ACC["dropped"])
     log("股票池 %d 只，指数 2 个；主源腾讯证券（缓存 %d 秒），浏览器打开 index.html 即可连接。"
         % (len(load_stock_codes()), QUOTE_TTL))
     warm_industry_map_in_background()   # 后台预热行业/板块映射（失败不影响任何功能）
     try:
-        ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+        ThreadingHTTPServer((ACC["bind"], PORT), Handler).serve_forever()
     except KeyboardInterrupt:
         log("已停止")
 
